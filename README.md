@@ -1,5 +1,7 @@
 # 简书 Y1 固件
 
+正式版 **1.0.0**。刷机镜像可在 [GitHub Releases](https://github.com/PengSlideLab1719/jianshuY1-PengSlideLab--firmware/releases/tag/v1.0.0) 下载。
+
 适用于简书 Y1 墨水屏阅读器的第三方固件，基于 ESP32-S3 和 Arduino-ESP32。此仓库包含固件源码、编译资源，以及固件内置的离线传书网页。
 
 ## 功能

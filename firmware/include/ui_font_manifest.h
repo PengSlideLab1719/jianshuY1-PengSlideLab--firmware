@@ -1,14 +1,17 @@
 #pragma once
 
+#include "version.h"
+
 // Fixed interface text, grouped by its display size in pixels. Adjacent display
 // sizes that use the same source bitmap are merged when the font is selected.
 namespace ui_font {
-constexpr uint32_t CacheVersion = 28;
+constexpr uint32_t CacheVersion = 29;
 struct Text { uint8_t size; const char* characters; };
 constexpr char Tabs[] = "阅读 附加功能 设置";
 constexpr char Settings[] = "阅读 墨水屏 休眠与电源 连接 录音机 字号 行距 段距 页边距 首行缩进 段落对齐 屏幕方向 黑底白字 字形 阅读进度 底部按键提示 正面翻页方向 侧面翻页方向 自定义字体范围 书籍图片显示 系统图片显示 自动休眠 锁屏模式 手机蓝牙窗口 蓝牙遥控翻页 沉浸式锁屏 PDM 麦克风（已安装时启用） 麦克风声道 紧凑 标准 宽松 无 窄 关闭 开启 左对齐 居中 竖屏 左横屏 倒置 右横屏 加粗 隐藏 显示 右键向后 右键向前 上键向前 上键向后 仅用于阅读 全局使用 灰度 黑白抖动 不显示 分钟 图片 待办 消息 融合 左 右 0123456789";
 constexpr char LockKeys[] = "按电源键后按﹁▲﹂解锁并保留便签，﹁●﹂解锁并删除便签以";
 constexpr Text Manifest[] = {
+    {19, "github.com/" Y1_SOURCE_OWNER "/" Y1_SOURCE_REPOSITORY},
     {16, LockKeys}, {16, "Firmware by PengSlideLab"},
     {17, "电量 —充电中估计充满蓝牙开关 Wi-Fi0123456789%"},
     {17, "试读 已下载 未下载 已保存的网络可直接连接，其他网络请用手机配网。"},

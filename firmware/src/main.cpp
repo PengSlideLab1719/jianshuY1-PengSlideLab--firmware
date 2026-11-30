@@ -649,7 +649,8 @@ void drawAbout() {
     screen.label(left, 542, "See the GNU Affero General Public License", 17, width);
     screen.label(left, 568, "for more details.", 17, width);
     screen.label(left, 594, "https://www.gnu.org/licenses/agpl-3.0.html", 16, width);
-    screen.label(left, 632, "GitHub  待项目发布后补充", 19, width);
+    screen.label(left, 632, "github.com/" Y1_SOURCE_OWNER "/", 19, width);
+    screen.label(left, 657, Y1_SOURCE_REPOSITORY, 19, width);
     hints("返回", "", "", "");
 }
 
