@@ -1,0 +1,155 @@
+#include "library.h"
+#include "weread.h"
+
+#include <algorithm>
+#include "miniz_tinfl.h"
+
+extern const uint8_t defaultCover[] asm("_binary_assets_default_cover_z_start");
+extern const uint8_t defaultCoverEnd[] asm("_binary_assets_default_cover_z_end");
+extern const uint8_t defaultCoverDither[] asm("_binary_assets_default_cover_dither_z_start");
+extern const uint8_t defaultCoverDitherEnd[] asm("_binary_assets_default_cover_dither_z_end");
+
+namespace {
+constexpr auto LocalFavoritePath = "/.y1-favorites";
+constexpr auto WeReadFavoritePath = "/WeRead/.favorites";
+
+String fileTitle(const String& path) {
+    const int slash = path.lastIndexOf('/');
+    return path.substring(slash + 1, path.lastIndexOf('.'));
+}
+}
+
+Library::~Library() {
+    for (auto& cover : covers_) free(cover.pixels);
+}
+
+bool Library::isBook(const String& path) {
+    String lower = path;
+    lower.toLowerCase();
+    return lower.endsWith(".txt") || lower.endsWith(".epub") || lower.endsWith(".cbz");
+}
+
+void Library::collect(const String& folder, std::vector<ShelfBook>& books) {
+    File directory = storage_.open(folder);
+    if (!directory || !directory.isDirectory()) return;
+    std::vector<String> subfolders;
+    for (File file = directory.openNextFile(); file; file = directory.openNextFile()) {
+        if (file.name()[0] == '.') continue;
+        if (file.isDirectory()) subfolders.emplace_back(file.path());
+        else if (isBook(file.name())) books.push_back({file.path(), fileTitle(file.path()), ""});
+    }
+    directory.close();
+    for (const auto& subfolder : subfolders) collect(subfolder, books);
+}
+
+std::vector<ShelfBook> Library::catalog(bool readAuthors, const String& root) {
+    std::vector<ShelfBook> books;
+    collect(root, books);
+    if (readAuthors) {
+        BookArchive archive(storage_);
+        for (auto& book : books) {
+            String lower = book.path;
+            lower.toLowerCase();
+            if (lower.endsWith(".epub") && archive.open(book.path) && archive.readMetadata()) {
+                book.author = archive.author();
+                if (archive.title().length()) book.title = archive.title();
+            }
+            archive.close();
+            yield();
+        }
+    }
+    std::sort(books.begin(), books.end(), [](const ShelfBook& left, const ShelfBook& right) {
+        return left.title.compareTo(right.title) < 0;
+    });
+    return books;
+}
+
+std::vector<String> Library::favorites(bool weread) {
+    std::vector<String> selected;
+    File file = storage_.open(weread ? WeReadFavoritePath : LocalFavoritePath);
+    while (file && file.available()) {
+        String record = file.readStringUntil('\n');
+        if (record.endsWith("\r")) record.remove(record.length() - 1);
+        if (record.length() < 3 || record[1] != '/') continue;
+        String path = record.substring(1);
+        const auto previous = std::find(selected.begin(), selected.end(), path);
+        if (record[0] == '+' && previous == selected.end()) selected.push_back(path);
+        else if (record[0] == '-' && previous != selected.end()) selected.erase(previous);
+    }
+    selected.erase(std::remove_if(selected.begin(), selected.end(), [&](const String& path) {
+        return !storage_.exists(WeReadClient::textPath(storage_, path));
+    }), selected.end());
+    return selected;
+}
+
+bool Library::toggleFavorite(const String& path) {
+    if (path.isEmpty()) return false;
+    const bool weread = path.startsWith("/WeRead/");
+    const auto saved = favorites(weread);
+    const bool added = std::find(saved.begin(), saved.end(), path) == saved.end();
+    File log = storage_.open(weread ? WeReadFavoritePath : LocalFavoritePath, FILE_APPEND);
+    if (!log) return false;
+    const String record = String(added ? '+' : '-') + path + '\n';
+    return log.print(record) == record.length();
+}
+
+String Library::drawCover(Screen& screen, const String& path, int x, int y, int mode) {
+    auto preview = std::find_if(covers_.begin(), covers_.end(), [&](const Cover& cover) {
+        return cover.path == path && cover.mode == mode;
+    });
+    if (preview == covers_.end()) {
+        preview = covers_.begin() + nextCover_;
+        nextCover_ = (nextCover_ + 1) % covers_.size();
+        preview->path = path;
+        preview->title = path.isEmpty() ? String() : fileTitle(path);
+        preview->mode = mode;
+        preview->hasImage = false;
+        preview->placeholderLoaded = false;
+        BookArchive archive(storage_);
+        String lower = path;
+        lower.toLowerCase();
+        if ((lower.endsWith(".epub") || lower.endsWith(".cbz")) && archive.open(WeReadClient::archivePath(storage_, path))) {
+            const bool ready = lower.endsWith(".epub") ? archive.readMetadata() : archive.openComic();
+            if (archive.title().length()) preview->title = archive.title();
+            preview->hasImage = ready && archive.cover(screen, x, y, CoverWidth, CoverHeight, mode);
+            if (preview->hasImage) {
+                if (!preview->pixels) preview->pixels = static_cast<uint8_t*>(ps_malloc(CoverWidth * CoverHeight / 4));
+                if (!preview->pixels) {
+                    preview->path.clear();
+                    return preview->title;
+                }
+                screen.readPortraitPixels(x, y, CoverWidth, CoverHeight, preview->pixels);
+            }
+        }
+    }
+    if (preview->hasImage) {
+        screen.drawPortraitPixels(x, y, CoverWidth, CoverHeight, preview->pixels);
+    } else {
+        if (!preview->pixels) preview->pixels = static_cast<uint8_t*>(ps_malloc(CoverWidth * CoverHeight / 4));
+        if (preview->pixels) {
+            const auto* compressed = mode ? defaultCoverDither : defaultCover;
+            const auto* end = mode ? defaultCoverDitherEnd : defaultCoverEnd;
+            if (!preview->placeholderLoaded) {
+                const size_t size = tinfl_decompress_mem_to_mem(
+                    preview->pixels, CoverWidth * CoverHeight / 4, compressed, end - compressed,
+                    TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+                preview->placeholderLoaded = size == CoverWidth * CoverHeight / 4;
+            }
+            if (preview->placeholderLoaded) {
+                screen.drawPortraitPixels(x, y, CoverWidth, CoverHeight, preview->pixels);
+            }
+        }
+    }
+    return preview->title;
+}
+
+void Library::clearCovers() {
+    for (auto& cover : covers_) cover.path.clear();
+    nextCover_ = 0;
+}
+
+bool Library::hasCover(const String& path, int mode) const {
+    return std::any_of(covers_.begin(), covers_.end(), [&](const Cover& cover) {
+        return cover.path == path && cover.mode == mode && cover.hasImage;
+    });
+}

@@ -1,0 +1,8 @@
+# Name,Type,SubType,Offset,Size,Flags
+nvs,data,nvs,0x9000,0x5000,
+otadata,data,ota,0xe000,0x2000,
+app_a,app,ota_0,0x10000,0x700000,
+app_b,app,ota_1,0x710000,0x700000,
+coredump,data,coredump,0xe10000,0x10000,
+littlefs,data,spiffs,0xe20000,0x1e0000,
+

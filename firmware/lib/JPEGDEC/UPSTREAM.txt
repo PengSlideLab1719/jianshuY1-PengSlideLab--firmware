@@ -1,0 +1,2 @@
+JPEGDEC by Larry Bank, Apache 2.0, upstream revision 86282979224c8a32fd51e091ed5a35b0c699a52b.
+The bundled jpeg.inl includes the three JPEGDEC patches from CrossMux's scripts/jpegdec_patches directory at revision 86ef6dccc5b243698766560c129e0106a2507d07.

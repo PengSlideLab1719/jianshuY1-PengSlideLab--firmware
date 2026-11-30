@@ -1,0 +1,707 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>简书 Y1</title>
+<style>
+  :root { background: #f6f5f1; color: #20231f; font: 16px "Instrument Sans", "Microsoft YaHei", system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { max-width: 760px; margin: auto; padding: clamp(18px,5vw,40px); }
+  header { border-bottom: 1px solid #cbc9c0; margin-bottom: 22px; }
+  h1 { font-size: 32px; margin: 0 0 15px; }
+  h2 { font-size: 22px; margin: 0 0 12px; }
+  button,input,select { font: inherit; color: inherit; }
+  button,select,input:not([type=range]) { max-width: 100%; background: #fff; border: 1px solid #aeb3a8; border-radius: 6px; padding: 9px 12px; }
+  button { cursor: pointer; }
+  nav { display: grid; grid-template-columns: repeat(auto-fit,minmax(130px,1fr)); gap: 8px; margin-bottom: 22px; }
+  nav button { text-align: left; min-height: 44px; }
+  .primary, nav button[aria-current="page"], .picture-controls button[aria-pressed="true"] { color: #fff; background: #284135; border-color: #284135; }
+  form,label,#crop { display: grid; justify-items: start; gap: 8px; }
+  form { gap: 14px; }
+  fieldset { display: grid; grid-template-columns: repeat(auto-fit,minmax(148px,1fr)); gap: 12px; width: 100%; border: 1px solid #cbc9c0; border-radius: 6px; }
+  #crop { width: 100%; gap: 12px; }
+  .picture-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+  .picture-editor { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 150px); gap: 16px; width: 100%; }
+  .picture-editor figure { min-width: 0; margin: 0; }
+  figcaption { margin-bottom: 6px; }
+  .picture-editor canvas { display: block; max-width: 100%; height: auto; background: #fff; outline: 1px solid #cbc9c0; }
+  #crop-source { touch-action: none; }
+  #crop-source[data-cropping] { cursor: move; }
+  #crop-source:focus-visible { outline: 2px solid #284135; }
+  #preview { width: min(100%, 150px); }
+  #crop-guide { margin: 0; font-size: .875rem; }
+  @media (max-width: 430px) { .picture-editor { grid-template-columns: minmax(0, 1fr) minmax(0, 92px); gap: 10px; } }
+  input[type=range], progress { width: min(100%,320px); }
+  ul { padding-left: 20px; }
+  li { padding: 7px 0; overflow-wrap: anywhere; }
+  a { color: #24553d; }
+  .recording button, .gallery-picture button, .managed-file button { margin-left: 8px; padding: 5px 8px; }
+  #status { color: #385647; overflow-wrap: anywhere; }
+  #status[data-error] { color: #9c3c31; }
+  [hidden] { display: none !important; }
+</style>
+<header><h1>简书 Y1</h1></header>
+<main>
+  <form id="pair">
+    <label>阅读器上的四位验证码
+      <input id="code" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required autocomplete="off">
+    </label>
+    <button class="primary">连接</button>
+  </form>
+  <div id="connected" hidden>
+    <nav aria-label="选择任务">
+      <button data-task="books">传书</button>
+      <button data-task="gallery">图库管理</button>
+      <button data-task="lock">更换锁屏图</button>
+      <button data-task="off">更换关机图</button>
+      <button data-task="temporary">发送便签</button>
+      <button data-task="recordings">录音管理</button>
+      <button data-task="font">字体管理</button>
+      <button data-task="settings">阅读器设置</button>
+    </nav>
+    <form id="upload" hidden>
+      <label id="source-label">选择书籍</label>
+      <input id="source" type="file" required aria-labelledby="source-label">
+      <button class="primary">发送</button>
+    </form>
+    <section id="managed-files" hidden>
+      <h2 id="managed-title"></h2>
+      <button id="folder-up" type="button" hidden>上一级</button>
+      <p id="managed-empty" hidden></p>
+      <ul id="managed-list"></ul>
+    </section>
+    <section id="gallery" hidden>
+      <h2>图库管理</h2>
+      <p id="gallery-empty" hidden>SD 卡中暂无图片</p>
+      <ul id="gallery-list" hidden></ul>
+    </section>
+    <form id="image-form" hidden>
+      <label>选择图片 <input id="picture" type="file" accept="image/*" required></label>
+      <div id="crop" hidden>
+        <div class="picture-controls" role="group" aria-label="图片布局">
+          <button type="button" data-fit="whole" aria-pressed="false">完整保留</button>
+          <button type="button" data-fit="crop" aria-pressed="false">裁剪填满</button>
+          <button type="button" data-turn="-1">向左旋转</button>
+          <button type="button" data-turn="1">向右旋转</button>
+        </div>
+        <p id="crop-guide"></p>
+        <label>预览模式
+          <select id="picture-mode"><option value="gray">灰度</option><option value="dither">黑白抖动</option></select>
+        </label>
+        <div class="picture-editor">
+          <figure><figcaption>原图</figcaption>
+            <canvas id="crop-source" tabindex="0" aria-label="原图和裁剪框" aria-describedby="crop-guide"></canvas>
+          </figure>
+          <figure><figcaption>上传预览</figcaption>
+            <canvas id="preview" width="568" height="758" aria-label="上传画面预览"></canvas>
+          </figure>
+        </div>
+      </div>
+      <button id="image-send" class="primary" disabled>发送</button>
+    </form>
+    <button id="clear-wallpaper" type="button" hidden></button>
+    <section id="recordings" hidden><h2>录音管理</h2><ul id="recording-list"></ul></section>
+    <form id="settings" hidden></form>
+  </div>
+  <progress id="progress" max="100" hidden></progress>
+  <p id="status" role="status" aria-live="polite"></p>
+</main>
+<script>
+"use strict";
+const select = query => document.querySelector(query);
+const pair = select('#pair'), connected = select('#connected');
+const uploadForm = select('#upload'), source = select('#source');
+const imageForm = select('#image-form'), picture = select('#picture'), crop = select('#crop');
+const preview = select('#preview'), context = preview.getContext('2d', {willReadFrequently: true});
+const pictureMode = select('#picture-mode');
+const tones = [0, 2, 3, 1];
+const bayer = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+const cropSource = select('#crop-source'), cropContext = cropSource.getContext('2d');
+const imageSend = select('#image-send');
+const cropRatio = preview.width / preview.height;
+const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
+let imageWidth, imageHeight, cropBox, drag, fitChoice;
+const statusLine = select('#status'), progress = select('#progress');
+const settings = select('#settings'), recordings = select('#recordings'), gallery = select('#gallery');
+const managedFiles = select('#managed-files'), folderUp = select('#folder-up');
+const clearWallpaper = select('#clear-wallpaper');
+const wallpaperActions = {
+  lock: ['恢复默认锁屏图', '删除当前自定义锁屏图并恢复默认？', '已恢复默认锁屏图'],
+  off: ['恢复默认关机图', '删除当前自定义关机图并恢复默认？', '已恢复默认关机图'],
+  temporary: ['删除便签', '删除阅读器上的便签？', '便签已删除']
+};
+const pictureTasks = ['gallery', 'lock', 'off', 'temporary'];
+const fileTasks = {
+  books: {root: '/Books', kind: '书籍', extension: /\.(txt|epub|cbz)$/i},
+  font: {root: '/Fonts', kind: '字体', extension: /\.(ttf|otf|y1font)$/i}
+};
+let fileFolder = '';
+const query = new URLSearchParams(location.search);
+const app = query.get('app') === '1';
+let token = sessionStorage.getItem('y1session') || '';
+let task = 'books', image = null, turns = 0, busy = false;
+let settingSaves = Promise.resolve();
+
+function report(message, failed = false) {
+  statusLine.textContent = message;
+  statusLine.toggleAttribute('data-error', failed);
+}
+
+function authenticate() {
+  token = '';
+  sessionStorage.removeItem('y1session');
+  pair.hidden = false;
+  connected.hidden = true;
+}
+
+function endpoint(resource, parameters) {
+  return resource + '?' + new URLSearchParams(parameters);
+}
+
+async function api(resource, options = {}) {
+  const headers = new Headers(options.headers);
+  if (token) headers.set('Authorization', 'Bearer ' + token);
+  const response = await fetch('/api/' + resource, {...options, headers});
+  if (!response.ok) {
+    if (response.status === 401 && resource !== 'auth') authenticate();
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.error || '连接阅读器失败');
+  }
+  return response;
+}
+
+async function perform(operation) {
+  try { await operation(); }
+  catch (error) { report(error.message, true); }
+}
+
+function upload(path, file, role) {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('file', file);
+    const request = new XMLHttpRequest();
+    request.open('POST', '/api/' + endpoint('upload', role ? {path, role} : {path}));
+    request.setRequestHeader('Authorization', 'Bearer ' + token);
+    const started = performance.now();
+    request.upload.onprogress = event => {
+      if (!event.lengthComputable) return;
+      const percent = Math.floor(event.loaded * 100 / event.total);
+      const rate = event.loaded / Math.max(.1, (performance.now() - started) / 1000) / 1024;
+      progress.value = percent;
+      report((app ? 'Wi-Fi · ' : '') + percent + '% · ' + rate.toFixed(1) + ' KB/s');
+    };
+    request.onload = () => {
+      if (request.status === 200) resolve();
+      else {
+        if (request.status === 401) authenticate();
+        let message = '阅读器未能保存文件';
+        try { message = JSON.parse(request.responseText).error || message; } catch {}
+        reject(new Error(message));
+      }
+    };
+    request.onerror = () => reject(new Error('传输中断，请重新连接阅读器'));
+    request.send(form);
+  });
+}
+
+async function send(operation, label) {
+  if (busy) return;
+  busy = true;
+  progress.hidden = false;
+  progress.value = 0;
+  report(app ? '正在通过 Wi-Fi 发送' : '正在发送');
+  try {
+    await operation();
+    progress.value = 100;
+    report(label);
+  } catch (error) {
+    progress.hidden = true;
+    report(error.message, true);
+  } finally {
+    busy = false;
+  }
+}
+
+function fitWhole() {
+  return fitChoice ?? (imageWidth > imageHeight);
+}
+
+function resetCropBox() {
+  const rotated = turns % 2 !== 0;
+  imageWidth = rotated ? image.naturalHeight : image.naturalWidth;
+  imageHeight = rotated ? image.naturalWidth : image.naturalHeight;
+  const height = Math.min(imageHeight, imageWidth / cropRatio);
+  const width = height * cropRatio;
+  cropBox = {x: (imageWidth - width) / 2, y: (imageHeight - height) / 2, width, height};
+  const scale = Math.min(480 / imageWidth, 400 / imageHeight);
+  cropSource.width = Math.max(1, Math.round(imageWidth * scale));
+  cropSource.height = Math.max(1, Math.round(imageHeight * scale));
+}
+
+function drawRotated(target, width, height, x, y, scaleX, scaleY = scaleX) {
+  target.fillStyle = '#fff';
+  target.fillRect(0, 0, width, height);
+  target.save();
+  target.translate(x, y);
+  target.scale(scaleX, scaleY);
+  target.rotate(turns * Math.PI / 2);
+  target.drawImage(image, -image.naturalWidth / 2, -image.naturalHeight / 2);
+  target.restore();
+}
+
+function drawCropSource() {
+  const {width, height} = cropSource;
+  const sx = width / imageWidth, sy = height / imageHeight;
+  drawRotated(cropContext, width, height, width / 2, height / 2, sx, sy);
+  if (fitWhole()) return;
+  const left = cropBox.x * sx, top = cropBox.y * sy;
+  const boxWidth = cropBox.width * sx, boxHeight = cropBox.height * sy;
+  const right = left + boxWidth, bottom = top + boxHeight;
+  const displayWidth = cropSource.getBoundingClientRect().width;
+  if (!displayWidth) return;
+  const unit = width / displayWidth;
+  cropContext.fillStyle = 'rgba(0,0,0,.45)';
+  cropContext.fillRect(0, 0, width, top);
+  cropContext.fillRect(0, bottom, width, height - bottom);
+  cropContext.fillRect(0, top, left, boxHeight);
+  cropContext.fillRect(right, top, width - right, boxHeight);
+  cropContext.lineWidth = 4 * unit;
+  cropContext.strokeStyle = '#284135';
+  cropContext.strokeRect(left, top, boxWidth, boxHeight);
+  cropContext.lineWidth = 2 * unit;
+  cropContext.strokeStyle = '#fff';
+  cropContext.strokeRect(left, top, boxWidth, boxHeight);
+  cropContext.fillStyle = '#fff';
+  for (const x of [left, right]) for (const y of [top, bottom]) {
+    cropContext.fillRect(Math.max(0, Math.min(width - 8 * unit, x - 4 * unit)),
+      Math.max(0, Math.min(height - 8 * unit, y - 4 * unit)), 8 * unit, 8 * unit);
+  }
+}
+
+function drawPictureOutput() {
+  const {width, height} = preview;
+  const whole = fitWhole();
+  const scale = whole ? Math.min(width / imageWidth, height / imageHeight) : height / cropBox.height;
+  const x = whole ? width / 2 : (imageWidth / 2 - cropBox.x) * scale;
+  const y = whole ? height / 2 : (imageHeight / 2 - cropBox.y) * scale;
+  drawRotated(context, width, height, x, y, scale);
+  const pixels = context.getImageData(0, 0, width, height);
+  const frameBytes = width * height / 4;
+  const packed = new Uint8Array(frameBytes * 2);
+  const showDither = pictureMode.value === 'dither';
+  for (let y = 0; y < height; ++y) {
+    const thresholds = bayer[y & 3];
+    for (let x = 0; x < width; ++x) {
+      const i = y * width + x;
+      const p = i * 4;
+      const luminance = 299 * pixels.data[p] + 587 * pixels.data[p + 1] + 114 * pixels.data[p + 2];
+      const gray = Math.floor((luminance + 42500) / 85000);
+      const white = luminance > (thresholds[x & 3] * 16 + 8) * 1000;
+      const shift = 6 - (x & 3) * 2;
+      packed[i >> 2] |= tones[gray] << shift;
+      packed[frameBytes + (i >> 2)] |= Number(white) << shift;
+      pixels.data[p] = pixels.data[p + 1] = pixels.data[p + 2] = showDither ? Number(white) * 255 : gray * 85;
+    }
+  }
+  context.putImageData(pixels, 0, 0);
+  return packed;
+}
+
+pictureMode.addEventListener('change', () => { if (image) drawPictureOutput(); });
+
+function updatePictureEditor() {
+  const whole = fitWhole();
+  for (const button of crop.querySelectorAll('[data-fit]'))
+    button.setAttribute('aria-pressed', String((button.dataset.fit === 'whole') === whole));
+  cropSource.toggleAttribute('data-cropping', !whole);
+  select('#crop-guide').textContent = whole ? '保留整张图片，空白处填白。' : '拖动裁剪框选区域，拖动四角调整大小。';
+  drawCropSource();
+  drawPictureOutput();
+}
+
+function pointerInImage(event) {
+  const rect = cropSource.getBoundingClientRect();
+  return {x: (event.clientX - rect.left) * imageWidth / rect.width,
+          y: (event.clientY - rect.top) * imageHeight / rect.height,
+          hitX: 15 * imageWidth / rect.width, hitY: 15 * imageHeight / rect.height};
+}
+
+function moveCrop(x, y) {
+  cropBox.x = Math.max(0, Math.min(imageWidth - cropBox.width, x));
+  cropBox.y = Math.max(0, Math.min(imageHeight - cropBox.height, y));
+}
+
+cropSource.addEventListener('pointerdown', event => {
+  if (!image || fitWhole() || drag || event.button !== 0) return;
+  const point = pointerInImage(event);
+  const {x, y, width, height} = cropBox;
+  const corner = corners.find(([dx, dy]) =>
+    Math.abs(point.x - (dx < 0 ? x : x + width)) <= point.hitX &&
+    Math.abs(point.y - (dy < 0 ? y : y + height)) <= point.hitY);
+  if (!corner && (point.x < x || point.x > x + width || point.y < y || point.y > y + height))
+    moveCrop(point.x - width / 2, point.y - height / 2);
+  drag = {id: event.pointerId, point, box: {...cropBox}, corner};
+  cropSource.setPointerCapture(event.pointerId);
+  drawCropSource();
+});
+cropSource.addEventListener('pointermove', event => {
+  if (drag?.id !== event.pointerId) return;
+  const point = pointerInImage(event);
+  const dx = point.x - drag.point.x, dy = point.y - drag.point.y;
+  const start = drag.box;
+  if (drag.corner) {
+    const [sx, sy] = drag.corner;
+    const anchorX = start.x + (sx < 0 ? start.width : 0);
+    const anchorY = start.y + (sy < 0 ? start.height : 0);
+    const minHeight = Math.min(imageHeight, imageWidth / cropRatio) / 3;
+    const maxHeight = Math.min(sy < 0 ? anchorY : imageHeight - anchorY,
+      (sx < 0 ? anchorX : imageWidth - anchorX) / cropRatio);
+    const proposed = start.height + (dx * sx * cropRatio + dy * sy) / (1 + cropRatio * cropRatio);
+    const height = Math.min(maxHeight, Math.max(minHeight, proposed));
+    const width = height * cropRatio;
+    cropBox = {x: anchorX - (sx < 0 ? width : 0), y: anchorY - (sy < 0 ? height : 0), width, height};
+  } else moveCrop(start.x + dx, start.y + dy);
+  drawCropSource();
+});
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  cropSource.addEventListener(type, event => {
+    if (drag?.id !== event.pointerId) return;
+    drag = null;
+    drawPictureOutput();
+  });
+}
+cropSource.addEventListener('keydown', event => {
+  if (!image || fitWhole()) return;
+  const offset = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[event.key];
+  if (!offset) return;
+  event.preventDefault();
+  const step = Math.min(imageWidth, imageHeight) / (event.shiftKey ? 10 : 50);
+  moveCrop(cropBox.x + offset[0] * step, cropBox.y + offset[1] * step);
+  updatePictureEditor();
+});
+
+async function changeFiles(operation, message) {
+  if (busy) return;
+  busy = true;
+  try {
+    await operation();
+    report(message);
+  } catch (error) { report(error.message, true); }
+  finally { busy = false; }
+}
+
+async function showManagedFiles(path) {
+  const currentTask = task;
+  const {root, kind, extension} = fileTasks[currentTask];
+  const files = await (await api(endpoint('files', {path}))).json();
+  if (task !== currentTask) return;
+  fileFolder = path;
+  const inFolder = path !== root;
+  select('#managed-title').textContent = inFolder ? path.slice(root.length + 1) : '已保存的' + kind;
+  folderUp.hidden = !inFolder;
+  const items = files.filter(file => file.dir ? currentTask === 'books' : extension.test(file.name));
+  items.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+  select('#managed-list').replaceChildren(...items.map(file => {
+    const row = document.createElement('li');
+    row.className = 'managed-file';
+    const entry = path + '/' + file.name;
+    const button = document.createElement('button');
+    button.type = 'button';
+    if (file.dir) {
+      button.textContent = '打开文件夹 ' + file.name;
+      button.addEventListener('click', () => {
+        changeFiles(() => showManagedFiles(entry), '');
+      });
+    } else {
+      row.append(file.name + (file.active ? '（使用中）' : ''));
+      button.textContent = '删除';
+      button.setAttribute('aria-label', '删除 ' + file.name);
+      button.addEventListener('click', () => {
+        const detail = file.active ? '删除后会切回内置字体。' : '';
+        if (busy || !window.confirm('删除' + kind + '「' + file.name + '」？' + detail)) return;
+        changeFiles(async () => {
+          await api(endpoint('file', {path: entry}), {method: 'DELETE'});
+          await showManagedFiles(path);
+        }, kind + '已删除');
+      });
+    }
+    row.append(button);
+    return row;
+  }));
+  const empty = select('#managed-empty');
+  empty.textContent = '暂无' + kind;
+  empty.hidden = items.length > 0;
+}
+
+async function showGallery() {
+  const files = await (await api(endpoint('files', {path: '/Pictures'}))).json();
+  if (task !== 'gallery') return;
+  const framePairBytes = preview.width * preview.height / 2;
+  const pictures = files.filter(file => !file.dir && /\.gray$/i.test(file.name) && file.size === framePairBytes);
+  pictures.sort((a, b) => a.name.localeCompare(b.name));
+  const items = pictures.map(({name}) => {
+    const row = document.createElement('li');
+    row.classList.add('gallery-picture');
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '删除';
+    remove.setAttribute('aria-label', '删除 ' + name);
+    remove.addEventListener('click', async () => {
+      if (busy || !window.confirm('删除图片「' + name + '」？')) return;
+      busy = true;
+      try {
+        await api(endpoint('file', {path: '/Pictures/' + name}), {method: 'DELETE'});
+        await showGallery();
+        report('图片已删除');
+      } catch (error) { report(error.message, true); }
+      finally { busy = false; }
+    });
+    row.append(name, remove);
+    return row;
+  });
+  const galleryList = select('#gallery-list');
+  galleryList.replaceChildren(...items);
+  galleryList.hidden = !items.length;
+  select('#gallery-empty').hidden = !!items.length;
+}
+
+async function showRecordings() {
+  const files = await (await api(endpoint('files', {path: '/Recordings'}))).json();
+  const items = files.filter(file => !file.dir && /\.wav$/i.test(file.name)).map(file => {
+    const row = document.createElement('li');
+    const link = document.createElement('a');
+    link.href = '/api/' + endpoint('download', {path: '/Recordings/' + file.name});
+    link.download = file.name;
+    link.textContent = file.name;
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.textContent = '重命名';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '删除';
+    const path = '/Recordings/' + file.name;
+    async function change(operation, message) {
+      if (busy) return;
+      busy = true;
+      try {
+        await operation();
+        await showRecordings();
+        report(message);
+      } catch (error) { report(error.message, true); }
+      finally { busy = false; }
+    }
+    rename.addEventListener('click', () => {
+      const entered = window.prompt('输入录音名称', file.name.slice(0, -4));
+      if (entered === null) return;
+      let name = entered.trim();
+      if (!name || name.startsWith('.') || /[\\/:*?"<>|]/.test(name)) {
+        report('请输入有效的录音名称', true);
+        return;
+      }
+      if (!/\.wav$/i.test(name)) name += '.wav';
+      if (name === file.name) return;
+      change(() => api('rename', {method: 'POST', body: new URLSearchParams({path, to: '/Recordings/' + name})}), '录音已重命名');
+    });
+    remove.addEventListener('click', () => {
+      if (window.confirm('删除录音「' + file.name + '」？')) {
+        change(() => api(endpoint('file', {path}), {method: 'DELETE'}), '录音已删除');
+      }
+    });
+    row.classList.add('recording');
+    row.append(link, rename, remove);
+    return row;
+  });
+  select('#recording-list').replaceChildren(...items);
+  if (!items.length) report('暂无录音');
+}
+
+async function showSettings() {
+  const fields = await (await api('settings')).json();
+  const groups = new Map();
+  settings.replaceChildren();
+  for (const field of fields) {
+    if (!groups.has(field.group)) {
+      const group = document.createElement('fieldset');
+      const legend = document.createElement('legend');
+      legend.textContent = field.group;
+      group.append(legend);
+      groups.set(field.group, group);
+      settings.append(group);
+    }
+    const label = document.createElement('label');
+    label.textContent = field.label;
+    const input = document.createElement('select');
+    let saved = String(field.value);
+    for (const [index, option] of field.options.entries())
+      input.append(new Option(option, index, false, String(index) === saved));
+    input.addEventListener('change', () => {
+      const value = input.value;
+      settingSaves = settingSaves.then(async () => {
+        try {
+          await api('settings', {method: 'POST', body: new URLSearchParams({[field.id]: value})});
+          saved = value;
+          report('已同步到阅读器');
+        } catch (error) {
+          if (input.value === value) input.value = saved;
+          report(error.message, true);
+        }
+      });
+    });
+    label.append(input);
+    groups.get(field.group).append(label);
+  }
+}
+
+async function chooseTask(next) {
+  if (busy) return;
+  task = next;
+  progress.hidden = true;
+  report('');
+  for (const button of document.querySelectorAll('[data-task]')) {
+    if (button.dataset.task === task) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  uploadForm.hidden = task !== 'books' && task !== 'font';
+  select('#source-label').textContent = task === 'font' ? '选择 TTF 或 OTF 字体' : '选择 TXT、EPUB 或 CBZ';
+  source.accept = task === 'font' ? '.ttf,.otf,.y1font' : '.txt,.epub,.cbz';
+  source.multiple = task === 'books';
+  source.value = '';
+  imageForm.hidden = !pictureTasks.includes(task);
+  if (!imageForm.hidden && image) drawCropSource();
+  gallery.hidden = task !== 'gallery';
+  recordings.hidden = task !== 'recordings';
+  settings.hidden = task !== 'settings';
+  const fileTask = fileTasks[task];
+  managedFiles.hidden = !fileTask;
+  clearWallpaper.hidden = !(task in wallpaperActions);
+  if (!clearWallpaper.hidden) clearWallpaper.textContent = wallpaperActions[task][0];
+  if (fileTask) {
+    fileFolder = fileTask.root;
+    select('#managed-list').replaceChildren();
+    select('#managed-title').textContent = '已保存的' + fileTask.kind;
+    select('#managed-empty').hidden = true;
+    folderUp.hidden = true;
+    await showManagedFiles(fileFolder);
+  }
+  if (task === 'gallery') await showGallery();
+  if (task === 'recordings') await showRecordings();
+  if (task === 'settings') await showSettings();
+}
+
+async function connect(value) {
+  token = value;
+  await api('settings');
+  sessionStorage.setItem('y1session', token);
+  pair.hidden = true;
+  connected.hidden = false;
+  const requested = query.get('task');
+  await chooseTask(requested && document.querySelector('[data-task="' + CSS.escape(requested) + '"]') ? requested : 'books');
+}
+
+pair.addEventListener('submit', event => {
+  event.preventDefault();
+  perform(async () => {
+    const code = select('#code').value;
+    const response = await api('auth', {method: 'POST', body: new URLSearchParams({code})});
+    await connect((await response.json()).token);
+  });
+});
+for (const button of document.querySelectorAll('[data-task]'))
+  button.addEventListener('click', () => perform(() => chooseTask(button.dataset.task)));
+settings.addEventListener('submit', event => event.preventDefault());
+folderUp.addEventListener('click', () => {
+  changeFiles(() => showManagedFiles(fileFolder.slice(0, fileFolder.lastIndexOf('/'))), '');
+});
+clearWallpaper.addEventListener('click', () => {
+  if (busy) return;
+  const role = task;
+  const [, prompt, success] = wallpaperActions[role];
+  if (window.confirm(prompt)) changeFiles(() => api(endpoint('wallpaper', {role}), {method: 'DELETE'}), success);
+});
+uploadForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const font = task === 'font';
+  const {extension} = fileTasks[task];
+  const directory = fileFolder;
+  const files = Array.from(source.files);
+  if (files.some(file => !extension.test(file.name))) { report('请选择对应格式的文件', true); return; }
+  send(async () => {
+    for (let file of files) {
+      if (font && !/\.y1font$/i.test(file.name)) {
+        report('正在生成阅读器字形包');
+        let fontBake;
+        let loadError;
+        for (let attempt = 0; attempt < 3 && !fontBake; attempt++) {
+          try { fontBake = await import(`/font/font-bake.mjs?attempt=${attempt}`); }
+          catch (error) {
+            loadError = error;
+            if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 300));
+          }
+        }
+        if (!fontBake) throw loadError;
+        await new Promise(requestAnimationFrame);
+        const data = await fontBake.prepareFont(await file.arrayBuffer(), (completed, total) =>
+          report(`正在生成字形包 ${completed}/${total}`));
+        const name = file.name.replace(/\.(ttf|otf)$/i, '.y1font');
+        file = new File([data], name, {type: 'application/octet-stream'});
+      }
+      await upload(directory + '/' + file.name, file);
+    }
+    source.value = '';
+    await showManagedFiles(directory);
+  }, font ? '字体已保存，可在阅读器上选择' : '书籍已进入书架');
+});
+picture.addEventListener('change', () => perform(async () => {
+  const file = picture.files[0];
+  image = null;
+  drag = null;
+  imageSend.disabled = true;
+  crop.hidden = true;
+  if (!file) return;
+  const address = URL.createObjectURL(file);
+  try {
+    const decoded = new Image();
+    decoded.src = address;
+    await decoded.decode();
+    if (picture.files[0] !== file) return;
+    image = decoded;
+    turns = 0;
+    fitChoice = null;
+    crop.hidden = false;
+    resetCropBox();
+    updatePictureEditor();
+    imageSend.disabled = false;
+  } finally {
+    URL.revokeObjectURL(address);
+  }
+}));
+for (const button of crop.querySelectorAll('[data-turn]'))
+  button.addEventListener('click', () => {
+    drag = null;
+    turns = (turns + Number(button.dataset.turn) + 4) % 4;
+    resetCropBox();
+    updatePictureEditor();
+  });
+for (const button of crop.querySelectorAll('[data-fit]'))
+  button.addEventListener('click', () => {
+    drag = null;
+    fitChoice = button.dataset.fit === 'whole';
+    updatePictureEditor();
+  });
+imageForm.addEventListener('submit', event => {
+  event.preventDefault();
+  if (!image) return;
+  const packed = drawPictureOutput();
+  const name = picture.files[0].name.replace(/\.[^.]+$/, '') + '.gray';
+  const file = new File([packed], name, {type: 'application/octet-stream'});
+  const role = task === 'gallery' ? '' : task;
+  send(async () => {
+    await upload('/Pictures/' + name, file, role);
+    if (!role) await showGallery();
+  }, role ? '画面已设置' : '已保存到图库');
+});
+const offered = new URLSearchParams(location.hash.slice(1)).get('y1session');
+if (offered) history.replaceState(null, '', location.pathname + location.search);
+if (offered || token) perform(() => connect(offered || token));
+</script>
+</html>

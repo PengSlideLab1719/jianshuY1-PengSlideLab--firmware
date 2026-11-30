@@ -1,0 +1,505 @@
+#include "reader.h"
+#include "weread.h"
+
+#include <algorithm>
+
+extern const uint16_t gbkTable[] asm("_binary_assets_gbk_bin_start");
+
+namespace {
+constexpr const char* LocalProgressPath = "/.y1-reader-positions";
+constexpr const char* WeReadProgressPath = "/WeRead/.reader-positions";
+constexpr const char* LocalBookTextPath = "/.y1-open-book.txt";
+constexpr const char* WeReadBookTextPath = "/WeRead/.open-book.txt";
+constexpr uint32_t CheckpointMs = 120000;
+
+void remember(std::vector<ReadingProgress>& history, const ReadingProgress& progress) {
+    auto previous = std::find_if(history.begin(), history.end(), [&](const ReadingProgress& entry) {
+        return entry.path == progress.path;
+    });
+    if (previous != history.end()) history.erase(previous);
+    history.insert(history.begin(), progress);
+}
+}
+
+const std::vector<ReadingProgress>& Reader::history() {
+    if (historyLoaded_) return history_;
+    historyLoaded_ = true;
+    File file = storage_.open(wereadSpace_ ? WeReadProgressPath : LocalProgressPath);
+    while (file && file.available()) {
+        String record = file.readStringUntil('\n');
+        if (record.endsWith("\r")) record.remove(record.length() - 1);
+        const int split = record.indexOf('\t');
+        if (split < 1) continue;
+        ReadingProgress entry;
+        entry.offset = strtoul(record.c_str(), nullptr, 10);
+        int start = split + 1;
+        // Older builds wrote only the offset and the absolute path.
+        if (record[start] != '/') {
+            const int pagesEnd = record.indexOf('\t', start);
+            if (pagesEnd < 0) continue;
+            const int secondsEnd = record.indexOf('\t', pagesEnd + 1);
+            if (secondsEnd < 0) continue;
+            const int percentEnd = record.indexOf('\t', secondsEnd + 1);
+            if (percentEnd < 0) continue;
+            entry.pages = strtoul(record.c_str() + start, nullptr, 10);
+            entry.seconds = strtoul(record.c_str() + pagesEnd + 1, nullptr, 10);
+            entry.percent = min(100UL, strtoul(record.c_str() + secondsEnd + 1, nullptr, 10));
+            start = percentEnd + 1;
+            if (record[start] != '/') {
+                const int jumpEnd = record.indexOf('\t', start);
+                if (jumpEnd < 0) continue;
+                entry.jumpOrigin = strtoul(record.c_str() + start, nullptr, 10);
+                start = jumpEnd + 1;
+            }
+        }
+        entry.path = record.substring(start);
+        if (entry.path.startsWith("/")) remember(history_, entry);
+    }
+    return history_;
+}
+
+void Reader::setSpace(bool weread) {
+    if (wereadSpace_ == weread) return;
+    if (ready()) save();
+    wereadSpace_ = weread;
+    history_.clear();
+    historyLoaded_ = false;
+    progress_ = {};
+    path_.clear();
+}
+
+bool Reader::open(String path) {
+    close();
+    String lower = path;
+    lower.toLowerCase();
+    if (lower.endsWith(".epub") || lower.endsWith(".cbz")) {
+        if (!archive_.open(WeReadClient::archivePath(storage_, path))) return false;
+        if (lower.endsWith(".epub")) {
+            const String bookTextPath = wereadSpace_ ? WeReadClient::prepareEpubText(storage_, path) : String(LocalBookTextPath);
+            const String progressMapPath = wereadSpace_ ? WeReadClient::cacheFile(storage_, path, "progress.map") : String();
+            EpubProgressChapters progressChapters;
+            if (!archive_.extractEpub(bookTextPath, chapters_, progressMapPath, wereadSpace_ ? &progressChapters : nullptr)) {
+                archive_.close();
+                return false;
+            }
+            if (wereadSpace_) WeReadClient::indexEpub(storage_, path, chapters_, progressChapters);
+            source_ = storage_.open(bookTextPath);
+        } else comic_ = archive_.openComic();
+    } else {
+        source_ = storage_.open(WeReadClient::textPath(storage_, path));
+        if (wereadSpace_ && lower.endsWith(".txt")) {
+            imageDirectory_ = WeReadClient::cacheFile(storage_, path, "image-");
+            String tocPath = WeReadClient::cacheFile(storage_, path, "toc");
+            if (tocPath.isEmpty()) tocPath = path.substring(0, path.length() - 4) + ".toc";
+            File toc = storage_.open(tocPath);
+            while (toc && toc.available()) {
+                const String line = toc.readStringUntil('\n');
+                const int first = line.indexOf('\t');
+                const int second = line.indexOf('\t', first + 1);
+                const int third = line.indexOf('\t', second + 1);
+                const int titleAt = imageDirectory_.length() ? line.indexOf('\t', third + 1) : third;
+                if (first > 0 && second > first && third > second && titleAt >= third) {
+                    const auto offset = uint32_t(strtoul(line.c_str() + first + 1, nullptr, 10));
+                    chapters_.push_back({line.substring(titleAt + 1), offset});
+                }
+            }
+            if (source_) {
+                bookTitle_ = source_.readStringUntil('\n');
+                bookTitle_.trim();
+            }
+        }
+    }
+    if (!ready() || (!comic_ && (source_.isDirectory() || !source_.size()))) {
+        close();
+        return false;
+    }
+    path_ = path;
+    const char* recentKey = wereadSpace_ ? "wrRecent" : "recent";
+    if (settings_.storage().getString(recentKey, "") != path) settings_.storage().putString(recentKey, path);
+    const auto& recent = history();
+    const auto previous = std::find_if(recent.begin(), recent.end(), [&](const ReadingProgress& entry) {
+        return entry.path == path;
+    });
+    progress_ = previous == recent.end() ? ReadingProgress{} : *previous;
+    progress_.path = path;
+    jumpOrigin_ = progress_.jumpOrigin;
+    progressDirty_ = recent.empty() || recent.front().path != path;
+    if (comic_) {
+        restorePosition(progress_.offset);
+        complete_ = true;
+        return true;
+    }
+    length_ = source_.size();
+    cached_ = 0;
+    cacheStart_ = UINT32_MAX;
+    start_ = byteAt(0) == 0xef && byteAt(1) == 0xbb && byteAt(2) == 0xbf ? 3 : 0;
+    gbk_ = false;
+    if (lower.endsWith(".txt") && !start_) {
+        uint32_t probe = 0;
+        const auto end = min(length_, uint32_t(64 * 1024));
+        while (probe < end) {
+            const auto before = probe;
+            if (readUtf8(probe) == 0xfffd && probe == before + 1) {
+                gbk_ = true;
+                break;
+            }
+        }
+    }
+    pages_.assign(1, start_);
+    complete_ = false;
+    restorePosition(progress_.offset);
+    return true;
+}
+
+bool Reader::setOffset(uint32_t offset) {
+    if (!ready()) return false;
+    restorePosition(offset);
+    jumpOrigin_ = UINT32_MAX;
+    progressDirty_ = true;
+    return true;
+}
+
+void Reader::close() {
+    setReading(false);
+    if (ready() && path_.length()) save();
+    source_.close();
+    archive_.close();
+    imageDirectory_.clear();
+    bookTitle_.clear();
+    comic_ = false;
+    path_ = "";
+    pages_.clear();
+    chapters_.clear();
+    current_ = 0;
+    position_ = 0;
+    jumpOrigin_ = UINT32_MAX;
+    readingRemainder_ = 0;
+}
+
+void Reader::save() {
+    if (!ready() || (!comic_ && pages_.empty())) return;
+    accountTime(millis());
+    checkpointAt_ = millis();
+    const unsigned currentPercent = percent();
+    if (!progressDirty_ && progress_.offset == position_ && progress_.percent == currentPercent &&
+        progress_.jumpOrigin == jumpOrigin_) return;
+    File log = storage_.open(wereadSpace_ ? WeReadProgressPath : LocalProgressPath, FILE_APPEND);
+    if (!log) return;
+    const String record = String(position_) + '\t' + String(progress_.pages) + '\t' +
+        String(progress_.seconds) + '\t' + String(currentPercent) + '\t' +
+        String(jumpOrigin_) + '\t' + path_ + '\n';
+    if (log.print(record) != record.length()) return;
+    log.close();
+    progress_.offset = position_;
+    progress_.percent = currentPercent;
+    progress_.jumpOrigin = jumpOrigin_;
+    progressDirty_ = false;
+    remember(history_, progress_);
+}
+
+void Reader::accountTime(uint32_t now) {
+    if (!reading_) return;
+    const uint32_t elapsed = now - readingSince_ + readingRemainder_;
+    readingSince_ = now;
+    readingRemainder_ = elapsed % 1000;
+    if (elapsed >= 1000) {
+        progress_.seconds += elapsed / 1000;
+        progressDirty_ = true;
+    }
+}
+
+void Reader::setReading(bool active) {
+    if (active == reading_) return;
+    const auto now = millis();
+    if (active) readingSince_ = checkpointAt_ = now;
+    else accountTime(now);
+    reading_ = active;
+}
+
+void Reader::checkpoint() {
+    if (reading_ && millis() - checkpointAt_ >= CheckpointMs) save();
+}
+
+String Reader::title() const {
+    if (archive_.title().length()) return archive_.title();
+    if (bookTitle_.length()) return bookTitle_;
+    String title = path_.substring(path_.lastIndexOf('/') + 1);
+    const int dot = title.lastIndexOf('.');
+    return dot > 0 ? title.substring(0, dot) : title;
+}
+
+unsigned Reader::percent() const {
+    if (comic_) return static_cast<unsigned>((current_ + 1) * 100 / archive_.pictureCount());
+    if (!length_ || pages_.empty()) return 0;
+    if (complete_ && current_ + 1 == pages_.size()) return 100;
+    return static_cast<unsigned>((uint64_t(position_) * 100) / length_);
+}
+
+String Reader::meter() const {
+    return String(percent()) + "%   " + String(current_ + 1) + " / " +
+        (complete_ ? String(pageCount()) : String("计算中"));
+}
+
+String Reader::chapter() const {
+    if (comic_ || chapters_.empty() || pages_.empty()) return "";
+    const auto location = position_;
+    auto next = std::upper_bound(chapters_.begin(), chapters_.end(), location,
+        [](uint32_t offset, const Chapter& chapter) { return offset < chapter.position; });
+    return next == chapters_.begin() ? chapters_.front().name : (next - 1)->name;
+}
+
+int Reader::byteAt(uint32_t offset) {
+    if (offset >= length_) return -1;
+    if (offset < cacheStart_ || offset - cacheStart_ >= cached_) {
+        cacheStart_ = offset;
+        if (!source_.seek(offset)) return -1;
+        const int count = source_.read(cache_, sizeof(cache_));
+        cached_ = count > 0 ? count : 0;
+        if (!cached_) return -1;
+    }
+    return cache_[offset - cacheStart_];
+}
+
+uint32_t Reader::readGlyph(uint32_t& offset) {
+    if (!gbk_) return readUtf8(offset);
+    const int first = byteAt(offset++);
+    if (first < 0x80) return first < 0 ? 0 : first;
+    const int second = byteAt(offset);
+    if (first < 0x81 || first > 0xfe || second < 0x40 || second == 0x7f || second > 0xfe)
+        return 0xfffd;
+    ++offset;
+    const size_t index = (first - 0x81) * 190 + second - 0x40 - (second > 0x7f);
+    return gbkTable[index];
+}
+
+uint32_t Reader::readUtf8(uint32_t& offset) {
+    const int first = byteAt(offset++);
+    if (first < 0) return 0;
+    if (first < 128) return first;
+    const unsigned following = first >= 0xf0 && first <= 0xf4 ? 3 :
+        (first >= 0xe0 && first < 0xf0 ? 2 : (first >= 0xc2 && first < 0xe0 ? 1 : 0));
+    if (!following) return 0xfffd;
+    uint32_t value = first & (0x7f >> (following + 1));
+    for (unsigned i = 0; i < following; ++i) {
+        const int next = byteAt(offset);
+        if (next < 0 || (next & 0xc0) != 0x80) {
+            offset -= i;
+            return 0xfffd;
+        }
+        ++offset;
+        value = (value << 6) | (next & 0x3f);
+    }
+    return value;
+}
+
+int Reader::bodyBottom() const {
+    return screen_.height() - (settings_.get(Setting::Hints) ? 51 : 0) -
+        (settings_.get(Setting::Progress) ? 36 : 15);
+}
+
+uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* hasImage) {
+    const int fontSize = 20 + 4 * settings_.get(Setting::Size);
+    const int noteSize = max(11, fontSize / 2);
+    const int lineHeight = fontSize + 5 + 5 * settings_.get(Setting::Line);
+    const int paragraphGap = 5 * settings_.get(Setting::Paragraph);
+    const int margin = 20 + 12 * settings_.get(Setting::Margin);
+    const int maxWidth = screen_.width() - 2 * margin;
+    const bool center = settings_.get(Setting::Alignment);
+    const bool bold = settings_.get(Setting::Weight);
+    bool startsParagraph = offset == start_ || byteAt(offset - 1) == '\n';
+    struct Cell { uint32_t code; int width; const Ruby* note; };
+    Cell cells[128];
+    auto rubyWidth = [&](uint32_t from, uint32_t to, int size) {
+        int width = 0;
+        while (from < to) width += screen_.advance(readGlyph(from), size);
+        return width;
+    };
+    auto drawRubyText = [&](uint32_t from, uint32_t to, int left, int y, int width, int size) {
+        int x = left + (width - rubyWidth(from, to, size)) / 2;
+        while (from < to) {
+            const uint32_t code = readGlyph(from);
+            screen_.glyph(x, y, code, size, 0, size == fontSize && bold);
+            x += screen_.advance(code, size);
+        }
+    };
+    const int picture = settings_.get(Setting::Picture);
+    for (int y = top; y + fontSize <= bottom && offset < length_;) {
+        const auto* image = archive_.illustration(offset);
+        const bool cachedImage = imageDirectory_.length() && byteAt(offset) == '\f';
+        if (image || cachedImage) {
+            if (picture != 2) {
+                const int height = (bottom - top) * 3 / 5;
+                if (y + height > bottom) break;
+                if (hasImage) *hasImage = true;
+                if (draw) {
+                    const bool drawn = cachedImage ? drawImageFile(storage_, screen_, imageDirectory_ + String(offset),
+                        margin, y, maxWidth, height, picture, true) :
+                        archive_.illustration(screen_, *image, margin, y, maxWidth, height, picture, true);
+                    if (!drawn) screen_.centered(screen_.width() / 2, y + height / 2, "图片", 21);
+                }
+                y += height + 12;
+            }
+            offset = cachedImage ? offset + 1 : image->after;
+            startsParagraph = true;
+            continue;
+        }
+        size_t count = 0;
+        const int indent = startsParagraph && settings_.get(Setting::Indent) ? fontSize * 2 : 0;
+        int used = indent;
+        bool paragraph = false;
+        bool hasRuby = false;
+        const uint32_t lineStart = offset;
+        while (offset < length_ && count < sizeof(cells) / sizeof(cells[0])) {
+            if (archive_.illustration(offset) || (imageDirectory_.length() && byteAt(offset) == '\f')) break;
+            if (const auto* note = archive_.ruby(offset)) {
+                const int width = max(rubyWidth(note->start, note->baseEnd, fontSize),
+                                      rubyWidth(note->noteStart, note->noteEnd, noteSize));
+                if (width <= maxWidth - indent) {
+                    if (used + width > maxWidth) break;
+                    cells[count++] = {0, width, note};
+                    used += width;
+                    offset = note->after;
+                    hasRuby = true;
+                    continue;
+                }
+            }
+            const uint32_t start = offset;
+            uint32_t ch = readGlyph(offset);
+            if (ch == '\r' || ch == 0) continue;
+            if (ch == '\n') { paragraph = true; break; }
+            if (ch == '\t') ch = ' ';
+            if (ch == ' ' && archive_.tableDivider(start)) {
+                if (!count) continue;
+                ch = 0x2502;
+            }
+            const int width = screen_.advance(ch, fontSize);
+            if (used + width > maxWidth) { offset = start; break; }
+            cells[count++] = {ch, width, nullptr};
+            used += width;
+        }
+        const int extra = hasRuby ? noteSize + 2 : 0;
+        if (y + fontSize + extra > bottom) {
+            offset = lineStart;
+            break;
+        }
+        if (draw) {
+            int x = margin + indent + (center ? (maxWidth - used) / 2 : 0);
+            for (size_t i = 0; i < count; ++i) {
+                const auto& cell = cells[i];
+                if (cell.note) {
+                    const auto& note = *cell.note;
+                    drawRubyText(note.start, note.baseEnd, x, y + extra, cell.width, fontSize);
+                    drawRubyText(note.noteStart, note.noteEnd, x, y, cell.width, noteSize);
+                } else screen_.glyph(x, y + extra, cell.code, fontSize, 0, bold);
+                x += cell.width;
+            }
+        }
+        startsParagraph = paragraph;
+        y += lineHeight + extra + (paragraph ? paragraphGap : 0);
+    }
+    return offset;
+}
+
+bool Reader::draw(int top, int bottom) {
+    if (comic_) {
+        const int imageWidth = screen_.width() - 28;
+        const int imageHeight = bottom - top;
+        const int pictureMode = settings_.get(Setting::Picture);
+        if (!archive_.picture(screen_, current_, 14, top, imageWidth, imageHeight, pictureMode, true)) {
+            screen_.centered(screen_.width() / 2, (top + bottom) / 2, "图片", 28);
+        }
+        return true;
+    }
+    bool hasImage = false;
+    if (ready()) pageEnd(pages_[current_], true, top, bottom, &hasImage);
+    return hasImage;
+}
+
+void Reader::indexMore(unsigned budget) {
+    while (!complete_ && budget--) {
+        const uint32_t end = pageEnd(pages_.back(), false, bodyTop(), bodyBottom());
+        if (end >= length_ || end <= pages_.back()) complete_ = true;
+        else pages_.push_back(end);
+    }
+}
+
+void Reader::seekContent(uint32_t offset) {
+    while (!complete_ && pages_.back() <= offset) {
+        indexMore(1);
+        if ((pages_.size() & 63) == 0) yield();
+    }
+    auto next = std::upper_bound(pages_.begin(), pages_.end(), offset);
+    current_ = next == pages_.begin() ? 0 : next - pages_.begin() - 1;
+}
+
+void Reader::restorePosition(uint32_t offset) {
+    if (comic_) {
+        current_ = min(archive_.pictureCount() - 1, static_cast<size_t>(offset));
+        position_ = current_;
+    } else {
+        position_ = constrain(offset, start_, max(start_, length_ - 1));
+        seekContent(position_);
+    }
+}
+
+bool Reader::move(int direction) {
+    if (!ready()) return false;
+    if (direction < 0 && current_ == 0) {
+        while (!complete_) { indexMore(16); delay(1); }
+        if (pageCount() <= 1) return false;
+        current_ = pageCount() - 1;
+    } else {
+        if (direction > 0 && current_ + 1 >= pageCount() && !comic_) indexMore(1);
+        if (direction > 0 && current_ + 1 >= pageCount()) {
+            if (pageCount() <= 1) return false;
+            current_ = 0;
+        } else current_ += direction;
+    }
+    position_ = comic_ ? current_ : pages_[current_];
+    ++progress_.pages;
+    progressDirty_ = true;
+    return true;
+}
+
+bool Reader::jump(unsigned percent) {
+    if (!ready() || percent > 100) return false;
+    const auto origin = position_;
+    const uint32_t extent = comic_ ? archive_.pictureCount() - 1 : length_;
+    restorePosition(uint64_t(extent) * percent / 100);
+    if (position_ != origin) jumpOrigin_ = origin;
+    return true;
+}
+
+bool Reader::jumpPage(unsigned page) {
+    if (!ready() || page == 0) return false;
+    while (!complete_ && pageCount() < page) { indexMore(32); yield(); }
+    if (pageCount() < page) return false;
+    if (page - 1 != current_) {
+        jumpOrigin_ = position_;
+        restorePosition(comic_ ? page - 1 : pages_[page - 1]);
+    }
+    return true;
+}
+
+bool Reader::jumpChapter(unsigned chapter) {
+    if (chapter >= chapters_.size()) return false;
+    if (chapters_[chapter].position != position_) {
+        jumpOrigin_ = position_;
+        restorePosition(chapters_[chapter].position);
+    }
+    return true;
+}
+
+bool Reader::returnFromJump() {
+    if (!canReturnFromJump()) return false;
+    restorePosition(jumpOrigin_);
+    jumpOrigin_ = UINT32_MAX;
+    return true;
+}
+
+void Reader::reflow() {
+    if (!ready() || comic_) return;
+    pages_.assign(1, start_);
+    complete_ = false;
+    seekContent(position_);
+}

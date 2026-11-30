@@ -1,0 +1,1 @@
+lowzag v2.2.1, https://github.com/lowzag/lowzag. The firmware builds the streaming decoder only.

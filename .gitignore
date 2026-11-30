@@ -1,0 +1,8 @@
+firmware/.pio/
+__pycache__/
+*.pyc
+firmware/assets/unifont.z
+firmware/assets/default-cover*.z
+firmware/assets/default-lock*.z
+firmware/assets/default-off*.z
+*.log

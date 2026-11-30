@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.gray binary
+*.bin binary
+*.png binary
+*.z binary
+*.gz binary
+*.otf binary

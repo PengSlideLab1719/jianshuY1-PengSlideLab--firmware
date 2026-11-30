@@ -1,0 +1,9 @@
+# 第三方声明
+
+- `firmware/lib/CrossMuxImage/` 和 `firmware/lib/CrossMuxProgress/` 包含来自 CrossMux 的图像转换和微信读书进度解析代码。各目录内的 `LICENSE` 保留 MIT 授权和版权声明。图像代码来源版本及 Y1 适配说明见 `firmware/lib/CrossMuxImage/UPSTREAM.txt`。
+- `firmware/lib/JPEGDEC/` 和 `firmware/lib/AnimatedGIF/` 来自 Larry Bank 和 BitBank Software，使用 Apache License 2.0。JPEGDEC 的来源版本和 CrossMux 补丁见其目录内的 `UPSTREAM.txt`。PNGdec 1.1.6 由 PlatformIO 按 `firmware/platformio.ini` 下载，同样使用 Apache License 2.0。
+- `firmware/lib/LowZag/` 使用 MIT。`firmware/lib/miniz/` 保留随附的许可证。`firmware/include/stb_image.h` 和 `firmware/include/stb_truetype.h` 保留文件末尾的双许可条款。
+- Arduino-ESP32、ESP-IDF 和工具链由 PlatformIO 提供。构建对 BLE 的适配在 `firmware/ble_reuse.py` 和 `firmware/src/ble_reuse.cpp` 中。
+- `firmware/assets/unifont.bin` 从同目录的 GNU Unifont 16.0.04 HEX 文件生成。授权见 `Unifont-LICENSE.txt`，生成脚本为 `make-font.py`。
+- `firmware/assets/noto_sc.otf` 是 Noto Sans CJK SC 的字形子集。授权见 `NotoSansCJK-LICENSE.txt`，生成脚本为 `subset-noto.py`。输入为 Noto Sans CJK Regular 的 TTC 字体集。
+- `firmware/assets/gbk.bin` 是用 Python 的 GBK 编解码器生成的映射表，脚本为 `make-gbk.py`。

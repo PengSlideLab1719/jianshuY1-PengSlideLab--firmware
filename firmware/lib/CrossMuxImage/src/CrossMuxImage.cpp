@@ -1,0 +1,103 @@
+#include "CrossMuxImage.h"
+
+#include "GfxRenderer.h"
+#include "ProgressiveImage.h"
+#include "ImageDecoderFactory.h"
+#include "ImageDimsProbe.h"
+
+ImageStorage Storage;
+
+namespace {
+ImageDimsProbe probeImage(File& file) {
+    ImageDimsProbe probe;
+    const auto position = file.position();
+    if (!file.seek(0)) return probe;
+    uint8_t buffer[256];
+    while (const auto count = file.read(buffer, sizeof(buffer))) {
+        if (probe.write(buffer, count) < count) break;
+    }
+    file.seek(position);
+    return probe;
+}
+}
+
+const char* crossMuxImageExtension(File& file) {
+    return file ? ImageDimsProbe::extensionForFormat(probeImage(file).detectedFormat()) : nullptr;
+}
+
+bool drawCrossMuxImageCache(fs::FS& storage, Screen& screen, const String& path, int x, int y, int w, int h,
+                            int mode) {
+    if (mode == 2 || path.isEmpty()) return false;
+    File file = storage.open(path);
+    uint16_t size[2];
+    if (!file || file.read(reinterpret_cast<uint8_t*>(size), sizeof(size)) != sizeof(size)) return false;
+    const int width = size[0], height = size[1];
+    const size_t stride = (width + 3) / 4;
+    if (!width || !height || width > w || height > h || file.size() != sizeof(size) + stride * height) return false;
+    const int rowsPerRead = std::min(height, std::max(1, int(2048 / stride)));
+    std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[stride * rowsPerRead]);
+    if (!buffer) return false;
+    x += (w - width) / 2;
+    y += (h - height) / 2;
+    GfxRenderer renderer(screen, mode == 1);
+    bool read = true;
+    for (int line = 0; line < height; line += rowsPerRead) {
+        const int count = std::min(rowsPerRead, height - line);
+        if (file.read(buffer.get(), stride * count) != stride * count) {
+            read = false;
+            break;
+        }
+        for (int i = 0; i < count; ++i) {
+            const auto* row = buffer.get() + i * stride;
+            for (int col = 0; col < width; ++col) {
+                renderer.writePixel(x + col, y + line + i, (row[col / 4] >> (6 - 2 * (col & 3))) & 3);
+            }
+        }
+    }
+    if (read) Serial.printf("Y1 CrossMux image cache hit: %s\n", path.c_str());
+    return read;
+}
+
+bool drawCrossMuxImage(fs::FS& storage, Screen& screen, const String& path, int x, int y, int w, int h,
+                       int mode, const String& cachePath) {
+    if (mode == 2 || path.isEmpty()) return false;
+    File file = storage.open(path);
+    if (!file) return false;
+    const auto probe = probeImage(file);
+    const auto extension = ImageDimsProbe::extensionForFormat(probe.detectedFormat());
+    auto* decoder = ImageDecoderFactory::getDecoder(extension ? std::string(extension) : path.c_str());
+    if (!decoder) return false;
+    Storage.fs = &storage;
+    ImageDimensions dimensions{};
+    if (!probe.getDimensions(dimensions) && !decoder->getDimensions(path.c_str(), dimensions)) return false;
+
+    const float scale = std::min(1.0f, std::min(float(w) / dimensions.width, float(h) / dimensions.height));
+    RenderConfig config{};
+    config.maxWidth = std::max(1, int(dimensions.width * scale));
+    config.maxHeight = std::max(1, int(dimensions.height * scale));
+    config.x = x + (w - config.maxWidth) / 2;
+    config.y = y + (h - config.maxHeight) / 2;
+    config.useExactDimensions = true;
+    config.bilinearScaling = true;
+    const String temporary = cachePath.isEmpty() ? String() : cachePath + ".part";
+    if (!temporary.isEmpty() && storage.exists(temporary)) storage.remove(temporary);
+    config.cachePath = temporary.c_str();
+    GfxRenderer renderer(screen, mode == 1);
+    bool drawn = false;
+    if (probe.isProgressiveJpeg()) {
+        drawn = drawProgressiveImage(file, dimensions, renderer, config);
+        // A temporary PSRAM shortage must not permanently cache the DC preview.
+        if (!drawn) config.cachePath.clear();
+    }
+    file.close();
+    if (!drawn) drawn = decoder->decodeToFramebuffer(path.c_str(), renderer, config);
+    if (!temporary.isEmpty() && storage.exists(temporary)) {
+        if (drawn && !config.cachePath.empty()) {
+            if (storage.exists(cachePath)) storage.remove(cachePath);
+            if (!storage.rename(temporary, cachePath)) storage.remove(temporary);
+        } else storage.remove(temporary);
+    }
+    if (drawn) Serial.printf("Y1 CrossMux %s image rendered %dx%d\n", decoder->getFormatName(),
+                             config.maxWidth, config.maxHeight);
+    return drawn;
+}
