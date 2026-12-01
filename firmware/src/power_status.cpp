@@ -9,9 +9,14 @@ constexpr unsigned PulsePeriodMs = 360;
 constexpr unsigned PulseOnMs = 140;
 constexpr unsigned HalfBreathMs = 1000;
 constexpr unsigned FullConfirmMs = 30000;
+constexpr int BatteryBarHysteresis = 2;
 // The stock gauge reports 0% at 3.60 V. Confirm against battery-only load on Y1.
 constexpr unsigned LowBatteryMv = 3600;
 constexpr unsigned LowConfirmMs = 12000;
+
+int barsForPercent(int percent) {
+    return 1 + constrain(percent / 25, 0, 3);
+}
 
 int batteryPercent(unsigned mv) {
     // Voltage/percentage points from the stock battery profile.
@@ -40,6 +45,14 @@ void PowerStatus::sample(uint32_t now) {
         const unsigned mv = (3 * adc + 1) / 2;
         batteryMv_ = batteryMv_ ? (3 * batteryMv_ + mv + 2) / 4 : mv;
         percent_ = batteryPercent(batteryMv_);
+        if (batteryBars_ < 0) {
+            batteryBars_ = barsForPercent(percent_);
+        } else {
+            // Keep the displayed bar count while the ADC drifts near a boundary.
+            const int lower = barsForPercent(percent_ - BatteryBarHysteresis);
+            const int upper = barsForPercent(percent_ + BatteryBarHysteresis);
+            batteryBars_ = constrain(batteryBars_, lower, upper);
+        }
     }
     if (!y1hw::readUsbSenseMillivolts(usbSenseMv_)) {
         // Do not infer unplugging or power off on a contested ADC2 read.
@@ -87,10 +100,6 @@ void PowerStatus::setBrightness(unsigned duty) {
     }
     ledcWrite(IndicatorChannel, DutyMax - duty);
     brightness_ = duty;
-}
-
-int PowerStatus::batteryBars() const {
-    return percent_ < 0 ? -1 : 1 + min(3, percent_ / 25);
 }
 
 void PowerStatus::showBattery() {

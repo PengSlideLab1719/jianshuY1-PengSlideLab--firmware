@@ -1,5 +1,6 @@
 #include "phone.h"
 #include "wallpaper.h"
+#include "zlib_file.h"
 
 #include <BLE2902.h>
 #include <BLESecurity.h>
@@ -17,8 +18,20 @@ constexpr size_t MaxFontSize = 16 * 1024 * 1024;
 constexpr uint32_t ReadIdleMs = 10000;
 constexpr uint8_t ReadStart = 1, ReadData = 2, ReadEnd = 3, ReadError = 4;
 constexpr uint8_t TextPart = 5, TextEnd = 6;
+constexpr uint8_t UploadCheckpoint = 7;
 
 enum class FileKind { Recording, Font, Picture };
+
+bool expandStagedWallpaper(fs::FS& storage, size_t compressedSize) {
+    std::unique_ptr<uint8_t, decltype(&free)> pixels(
+        static_cast<uint8_t*>(ps_malloc(y1hw::SystemImageBytes)), free);
+    if (!pixels) return false;
+    File compressed = storage.open(Stage);
+    if (!compressed || !inflateZlibFile(compressed, compressedSize, pixels.get(), y1hw::SystemImageBytes)) return false;
+    compressed.close();
+    File staged = storage.open(Stage, FILE_WRITE);
+    return staged && staged.write(pixels.get(), y1hw::SystemImageBytes) == y1hw::SystemImageBytes;
+}
 
 bool fileName(const String& name, FileKind kind) {
     if (!name.length() || name.length() > 255 || name.startsWith(".")) return false;
@@ -157,6 +170,7 @@ void Phone::stop() {
     connected_ = greeted_ = false;
     pageTurns_ = 0;
     cancelUpload();
+    wallpaperReplyAt_ = 0;
     closeRead();
     commandParts_.clear();
     payloadType_.clear();
@@ -226,7 +240,7 @@ void Phone::tick() {
         Serial.printf("Y1 HID remote paired: %s\n", paired.c_str());
     }
     if (reading_ && millis() - readAt_ >= ReadIdleMs) closeRead();
-    if (duration_ && millis() - start_ >= duration_ && !reading_ && !uploading_) stop();
+    if (duration_ && millis() - start_ >= duration_ && !transferring()) stop();
 }
 
 void Phone::connectRemote(bool pairing) {
@@ -236,20 +250,32 @@ void Phone::connectRemote(bool pairing) {
     if (pairing || address.length()) remote_.search(address);
 }
 
+bool Phone::transferring() const {
+    // Let the last wallpaper result reach the phone before an expired idle timer powers BLE down.
+    return reading_ || uploading_ || (connected() && wallpaperReplyAt_ && millis() - wallpaperReplyAt_ < 1500);
+}
+
+void Phone::replyUpload(const char* kind, bool saved) {
+    if (strcmp(kind, "wallpaper") == 0) wallpaperReplyAt_ = millis();
+    notify(event_, String(saved ? "ok " : "error ") + kind);
+}
+
 void Phone::cancelUpload() {
     receiving_.close();
     if (uploading_) storage_.remove(Stage);
     uploading_ = false;
 }
 
-void Phone::beginUpload(const String& path, size_t length, const char* kind) {
+void Phone::beginUpload(const String& path, size_t length, const char* kind, bool compressed) {
     cancelUpload();
     receiving_ = storage_.open(Stage, FILE_WRITE);
     if (!receiving_) {
-        notify(event_, String("error ") + kind);
+        Serial.printf("Y1 BLE %s: cannot open SD staging file\n", kind);
+        replyUpload(kind, false);
         return;
     }
     uploading_ = true;
+    uploadCompressed_ = compressed;
     uploadPath_ = path;
     expectedBytes_ = length;
     receivedBytes_ = 0;
@@ -401,28 +427,43 @@ void Phone::process(const Packet& packet) {
         }
         return;
     }
-    if (kind <= 4) {
+    if (kind <= 4 || kind == UploadCheckpoint) {
         if (!connected()) return;
         if (lockOnly_ && kind == 1 && payloadType_.length()) {
             if (payload_.length() + packet.size <= 4600) {
                 payload_.concat(packet.bytes + 1, packet.size - 1);
             }
-        } else if (!lockOnly_ && kind == 2 && receiving_) {
+        } else if (!lockOnly_ && (kind == 2 || kind == UploadCheckpoint) && receiving_) {
             const size_t bytes = packet.size - 1;
             if (receivedBytes_ + bytes > expectedBytes_ ||
                 receiving_.write(reinterpret_cast<const uint8_t*>(packet.bytes + 1), bytes) != bytes) {
+                Serial.printf("Y1 BLE %s: SD staging write failed at %u/%u bytes\n",
+                              uploadKind_, unsigned(receivedBytes_), unsigned(expectedBytes_));
                 cancelUpload();
-                notify(event_, String("error ") + uploadKind_);
+                replyUpload(uploadKind_, false);
             } else {
                 receivedBytes_ += bytes;
+                if (kind == UploadCheckpoint) notify(event_, String("received ") + receivedBytes_);
             }
         } else if (!lockOnly_ && kind == 3 && receiving_) {
             receiving_.close();
-            const bool ok = receivedBytes_ == expectedBytes_ &&
-                replaceStagedFile(storage_, Stage, uploadPath_);
+            const char* failure = nullptr;
+            if (receivedBytes_ != expectedBytes_) failure = "transfer incomplete";
+            else if (uploadCompressed_ && !expandStagedWallpaper(storage_, expectedBytes_))
+                failure = "wallpaper expansion failed";
+            if (!failure && strcmp(uploadKind_, "wallpaper") == 0) {
+                File staged = storage_.open(Stage);
+                if (!isPreparedImage(staged)) failure = "SD staged image incomplete";
+            }
+            if (!failure && !replaceStagedFile(storage_, Stage, uploadPath_)) failure = "SD file replacement failed";
+            const bool ok = failure == nullptr;
+            if (failure) {
+                Serial.printf("Y1 BLE %s: %s (%u/%u bytes)\n", uploadKind_, failure,
+                              unsigned(receivedBytes_), unsigned(expectedBytes_));
+            }
             if (ok && uploadPath_.startsWith("/Pictures/")) galleryChanged_ = true;
             cancelUpload();
-            notify(event_, String(ok ? "ok " : "error ") + uploadKind_);
+            replyUpload(uploadKind_, ok);
         } else if (lockOnly_ && kind == 4) {
             if (payloadType_ == "todo") { todo = payload_; gotTodo = true; }
             if (payloadType_ == "messages") {
@@ -445,6 +486,10 @@ void Phone::processCommand(const String& value) {
         if (!esp_ble_get_bond_device_num()) return;
         if (!bound()) settings_.storage().putBool("phoneBound", true);
         greeted_ = true;
+        if (!lockOnly_) {
+            notify(event_, "wall zip");
+            notify(event_, "wall flow");
+        }
         notify(lockOnly_ ? lockEvent_ : event_, "ready");
         if (!lockOnly_) {
             notifyHotspot(transfer_.active());
@@ -566,23 +611,28 @@ void Phone::processCommand(const String& value) {
             }
         }
         notify(event_, "error settings");
-    } else if (value.startsWith("wall ")) {
+    } else if (value.startsWith("wall ") || value.startsWith("wallz ")) {
+        const bool compressed = value.startsWith("wallz ");
+        const int roleAt = compressed ? 6 : 5;
         const int split = value.lastIndexOf(' ');
-        const auto role = value.substring(5, split);
-        if (value.substring(split + 1).toInt() != y1hw::SystemImageBytes) {
-            notify(event_, "error wallpaper");
+        const long length = value.substring(split + 1).toInt();
+        if (split < roleAt || (compressed ? length <= 0 || length >= y1hw::SystemImageBytes :
+                                               length != y1hw::SystemImageBytes)) {
+            replyUpload("wallpaper", false);
             return;
         }
+        const auto role = value.substring(roleAt, split);
         if (role == "gallery") {
             unsigned number = 1;
             String path;
             do {
                 path = "/Pictures/图片-" + String(number++) + ".gray";
             } while (storage_.exists(path));
-            beginUpload(path, y1hw::SystemImageBytes, "wallpaper");
+            beginUpload(path, length, "wallpaper", compressed);
         } else {
             const auto* path = wallpaperPath(role);
-            if (path) beginUpload(path, y1hw::SystemImageBytes, "wallpaper");
+            if (path) beginUpload(path, length, "wallpaper", compressed);
+            else replyUpload("wallpaper", false);
         }
     } else if (value.startsWith("font ")) {
         const int split = value.indexOf(' ', 5);

@@ -11,7 +11,7 @@ public:
     void showBattery();
     void stopLight();
     int percent() const { return percent_; }
-    int batteryBars() const;
+    int batteryBars() const { return batteryBars_; }
     unsigned batteryMillivolts() const { return batteryMv_; }
     unsigned usbSenseMillivolts() const { return usbSenseMv_; }
     Supply supply() const { return supply_; }
@@ -26,6 +26,7 @@ private:
     unsigned batteryMv_ = 0;
     unsigned usbSenseMv_ = 0;
     int percent_ = -1;
+    int batteryBars_ = -1;
     unsigned pulses_ = 0;
     unsigned brightness_ = 0;
     bool sampled_ = false;

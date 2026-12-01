@@ -56,6 +56,7 @@ constexpr uint32_t LockMinutes[] = {1, 3, 5, 10, 0};
 constexpr uint32_t PowerHoldMs = 850;
 constexpr uint32_t PowerRestartMs = 5000;
 constexpr uint32_t UnlockWindowMs = 3000;
+constexpr uint32_t BootSdRetryDelayMs = 1500;
 constexpr auto WallpaperGroup = "休眠与电源";
 const char* const WallpaperSettings[] = {"锁屏图片", "关机图片"};
 const char* const Tabs[] = {"阅读", "附加功能", "设置"};
@@ -167,6 +168,8 @@ int settingDraft = 0;
 bool panelOk = false;
 bool cardOk = false;
 bool cardInitialized = false;
+unsigned bootSdRetries = 0;
+uint32_t bootSdAttemptAt = 0;
 bool flashOk = false;
 bool dirty = true;
 uint32_t lastInput = 0;
@@ -3086,6 +3089,10 @@ void setup() {
     const bool lockedWake = timerPoll || (cause == ESP_SLEEP_WAKEUP_EXT0 && retainedLock == LockMarker);
     const uint32_t wakeStarted = millis();
     if (lockedWake) startKeyReader();
+    else {
+        digitalWrite(y1hw::SdCs, HIGH);
+        pinMode(y1hw::SdCs, OUTPUT);
+    }
     Serial.begin(115200);
     phone.onFontSelection(applyReaderFont);
     phone.onFontDeletion(deleteReaderFont);
@@ -3118,7 +3125,10 @@ void setup() {
     retainedLock = 0;
     if (lockedWake) xQueueReset(keys);
     else startKeyReader();
-    mountCard(resetReason == ESP_RST_DEEPSLEEP ? Screen::FontLoad::Wake : Screen::FontLoad::Boot);
+    if (!mountCard(resetReason == ESP_RST_DEEPSLEEP ? Screen::FontLoad::Wake : Screen::FontLoad::Boot)) {
+        bootSdRetries = 2;
+        bootSdAttemptAt = millis();
+    }
     if (!panelOk) panelOk = epd.begin(resetReason == ESP_RST_DEEPSLEEP);
     if (restorePage) {
         restoreLockedPage();
@@ -3383,6 +3393,16 @@ void loop() {
     while (!locking && xQueueReceive(keys, &event, 0) == pdTRUE) handle(event);
     if (powerClicks.expire(millis()) == PowerClicks::Action::Lock) lock();
     if (locking) return;
+    if (!cardInitialized && bootSdRetries && millis() - bootSdAttemptAt >= BootSdRetryDelayMs) {
+        --bootSdRetries;
+        Serial.printf("Y1 SD startup retry, remaining=%u\n", bootSdRetries);
+        const auto fontLoad = esp_reset_reason() == ESP_RST_DEEPSLEEP ? Screen::FontLoad::Wake : Screen::FontLoad::Boot;
+        if (mountCard(fontLoad)) {
+            if (message == "无法读取 TF 卡") message.clear();
+            dirty = true;
+        }
+        bootSdAttemptAt = millis();
+    }
     serviceWeReadBackground();
     if (transfer.active() || page == Page::Wifi || isWeReadOnlineShelf(page) ||
         (page == Page::WeReadCache && wereadLocalFromOnlineMenu) ||

@@ -20,7 +20,7 @@ public:
     bool on() const { return active_; }
     bool connected() const { return connected_ && greeted_; }
     bool bound() const;
-    bool transferring() const { return reading_ || uploading_; }
+    bool transferring() const;
     void onFontSelection(bool (*callback)(const String&)) { selectFont_ = callback; }
     void onFontDeletion(bool (*callback)(const String&)) { deleteFont_ = callback; }
     void onWeReadDownloads(String (*list)(), bool (*remove)(const String&)) {
@@ -50,12 +50,14 @@ private:
     void notifyBytes(BLECharacteristic* characteristic, const uint8_t* data, size_t size);
     size_t packetCapacity() const;
     void cancelUpload();
-    void beginUpload(const String& path, size_t length, const char* kind);
+    void replyUpload(const char* kind, bool saved);
+    void beginUpload(const String& path, size_t length, const char* kind, bool compressed = false);
     Settings& settings_;
     fs::FS& storage_;
     WifiStation& station_;
     const Transfer& transfer_;
     bool uploading_ = false;
+    bool uploadCompressed_ = false;
     QueueHandle_t queue_ = nullptr;
     BLEServer* server_ = nullptr;
     BLECharacteristic* event_ = nullptr;
@@ -83,6 +85,7 @@ private:
     String (*weReadDownloads_)() = nullptr;
     bool (*deleteWeReadDownload_)(const String&) = nullptr;
     const char* uploadKind_ = nullptr;
+    uint32_t wallpaperReplyAt_ = 0;
     size_t expectedBytes_ = 0, receivedBytes_ = 0;
     File receiving_;
     String wifiStatus_;
