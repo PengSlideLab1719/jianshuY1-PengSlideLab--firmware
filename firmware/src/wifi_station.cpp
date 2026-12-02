@@ -22,6 +22,7 @@ bool WifiStation::connectKnown() {
 
 void WifiStation::stop() {
     connecting_ = false;
+    pendingSave_ = {};
     if (WiFi.getMode() == WIFI_STA) WiFi.mode(WIFI_OFF);
 }
 
@@ -39,6 +40,7 @@ int WifiStation::savedSlot(const String& ssid) const {
 
 bool WifiStation::connect(const String& ssid, const String& password) {
     if (!ssid.length()) return false;
+    pendingSave_ = {};
     WiFi.mode(WIFI_STA);
     WiFi.disconnect(false, false);
     WiFi.begin(ssid.c_str(), password.c_str());
@@ -50,14 +52,19 @@ bool WifiStation::connect(const String& ssid, const String& password) {
 
 void WifiStation::tick() {
     if (!connecting_) return;
-    if (connected()) {
+    if (connected() && WiFi.SSID() == connectingSsid_) {
         connecting_ = false;
+        if (!pendingSave_.ssid.isEmpty()) {
+            saveNetwork(pendingSave_.ssid, pendingSave_.password);
+            pendingSave_ = {};
+        }
         if (preferences_.getString("last", "") != connectingSsid_)
             preferences_.putString("last", connectingSsid_);
         return;
     }
     if (millis() - connectStarted_ >= ConnectTimeoutMs) {
         connecting_ = false;
+        pendingSave_ = {};
         WiFi.disconnect(false, false);
     }
 }
@@ -84,10 +91,14 @@ bool WifiStation::startScan() {
             const auto previous = std::find(scanSsids_, end, ssid);
             if (previous != end) {
                 const auto index = previous - scanSsids_;
-                scanRssis_[index] = max(scanRssis_[index], int(WiFi.RSSI(i)));
+                if (WiFi.RSSI(i) > scanRssis_[index]) {
+                    scanRssis_[index] = WiFi.RSSI(i);
+                    scanOpen_[index] = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+                }
                 continue;
             }
             scanSsids_[scanCount_] = ssid;
+            scanOpen_[scanCount_] = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
             scanRssis_[scanCount_++] = WiFi.RSSI(i);
         }
     }
@@ -108,6 +119,17 @@ bool WifiStation::networkSaved(int index) const {
     return index >= 0 && index < scanCount_ && savedSlot(scanSsids_[index]) >= 0;
 }
 
+bool WifiStation::networkOpen(int index) const {
+    return index >= 0 && index < scanCount_ && scanOpen_[index];
+}
+
+bool WifiStation::connectNew(const String& ssid, const String& password) {
+    if (ssid.isEmpty() || ssid.length() > 32 || password.length() > PasswordLimit ||
+        !connect(ssid, password)) return false;
+    pendingSave_ = {ssid, password};
+    return true;
+}
+
 bool WifiStation::connectSaved(const String& ssid) {
     const int slot = ssid.isEmpty() ? -1 : savedSlot(ssid);
     return slot >= 0 && connect(saved_[slot].ssid, saved_[slot].password);
@@ -117,8 +139,7 @@ void WifiStation::savedNetworks(std::vector<String>& ssids) const {
     for (const auto& network : saved_) if (network.ssid.length()) ssids.push_back(network.ssid);
 }
 
-bool WifiStation::provision(const String& ssid, const String& password) {
-    if (!ssid.length() || ssid.length() > 32 || password.length() > 63) return false;
+void WifiStation::saveNetwork(const String& ssid, const String& password) {
     int slot = savedSlot(ssid);
     if (slot < 0) {
         for (unsigned i = 0; i < SlotCount; ++i) if (!saved_[i].ssid.length()) { slot = int(i); break; }
@@ -128,6 +149,11 @@ bool WifiStation::provision(const String& ssid, const String& password) {
     saved_[slot].password = password;
     preferences_.putString((String("s") + slot).c_str(), ssid);
     preferences_.putString((String("p") + slot).c_str(), password);
+}
+
+bool WifiStation::provision(const String& ssid, const String& password) {
+    if (!ssid.length() || ssid.length() > 32 || password.length() > 63) return false;
+    saveNetwork(ssid, password);
     return connect(ssid, password);
 }
 

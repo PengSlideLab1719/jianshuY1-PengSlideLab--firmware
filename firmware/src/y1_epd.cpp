@@ -119,7 +119,8 @@ bool Y1Epd::ready(const char* phase, uint32_t timeoutMs, bool expectBusy) {
 
 bool Y1Epd::initialize(bool directUpdate) {
     // Both stock images initialize V1 DU with waveform ID 6 and GC with ID 0.
-    static const uint8_t config[][9] = {
+    // Use the stock Y1 panel settings for refresh completion and output release.
+    static constexpr uint8_t config[][9] = {
         {0x4d,1,0x78}, {0x00,2,0x07,0x29},
         {0x06,7,0x0d,0x12,0x30,0x20,0x19,0x34,0x10},
         {0x01,2,0x07,0x00}, {0x03,3,0x10,0x54,0x44},
@@ -196,15 +197,21 @@ void Y1Epd::text(int x, int y, const char* text, int scale) {
     }
 }
 
-bool Y1Epd::refresh(Refresh mode) {
+bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages) {
     if (!frame_ || !spi_.bus()) return false;
+    const bool turnedPage = mode == Refresh::ReaderTurn;
+    const bool reading = turnedPage || mode == Refresh::ReaderRedraw;
+    if (turnedPage && readerTurnsSinceFull_ + 1 >= fullRefreshPages) mode = Refresh::Full;
     unsigned changedPixels = 0;
     if (displayedValid_) {
         for (int i = 0; i < y1hw::GrayFrameBytes; ++i) {
             const unsigned diff = frame_[i] ^ displayed_[i];
             changedPixels += __builtin_popcount((diff | (diff >> 1)) & 0x55);
         }
-        if (!changedPixels && mode != Refresh::Full) return true;
+        if (!changedPixels && mode != Refresh::Full) {
+            if (turnedPage) ++readerTurnsSinceFull_;
+            return true;
+        }
     } else if (mode != Refresh::WakeNotice) {
         // Ordinary updates need a previous PSRAM frame to detect unchanged pixels.
         mode = Refresh::Full;
@@ -212,7 +219,7 @@ bool Y1Epd::refresh(Refresh mode) {
     // The final lock screen uses GC, so the transient notice can defer the
     // scheduled full refresh. An unknown panel state still needs GC recovery.
     if (updatesSinceFull == UnknownPanelState ||
-        (mode != Refresh::LockNotice && updatesSinceFull + 1 >= UpdatesPerFullRefresh))
+        (!reading && mode != Refresh::LockNotice && updatesSinceFull + 1 >= UpdatesPerFullRefresh))
         mode = Refresh::Full;
     const bool directUpdate = mode != Refresh::Full;
     // Only DU stays powered between draws. Changing to GC requires a reset.
@@ -264,11 +271,20 @@ bool Y1Epd::refresh(Refresh mode) {
     const bool success = (keptPowered || powerOff()) && refreshed;
     displayedValid_ = success && displayed_;
     if (displayedValid_) memcpy(displayed_, frame_, y1hw::GrayFrameBytes);
-    updatesSinceFull = success ? (mode == Refresh::Full ? 0 : updatesSinceFull + 1) : UnknownPanelState;
-    if (mode != Refresh::Full && !success) return refresh(Refresh::Full);
-    if (success) Serial.printf("EPD: %s, changed pixels=%u, updates since full=%u, reused power=%u\n",
-                               directUpdate ? "DU V1" : "GC full",
-                               changedPixels, unsigned(updatesSinceFull), unsigned(reuse));
-    return success;
+    if (!success) {
+        updatesSinceFull = UnknownPanelState;
+        return mode != Refresh::Full && refresh(Refresh::Full);
+    }
+    if (mode == Refresh::Full) {
+        updatesSinceFull = 0;
+        readerTurnsSinceFull_ = 0;
+    } else {
+        if (updatesSinceFull < UnknownPanelState - 1) ++updatesSinceFull;
+        if (turnedPage) ++readerTurnsSinceFull_;
+    }
+    Serial.printf("EPD: %s, changed pixels=%u, updates since full=%u, reused power=%u\n",
+                  directUpdate ? "DU V1" : "GC full",
+                  changedPixels, unsigned(updatesSinceFull), unsigned(reuse));
+    return true;
 }
 

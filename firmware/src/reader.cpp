@@ -1,7 +1,10 @@
 #include "reader.h"
 #include "weread.h"
+#include "y1_board.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <sys/stat.h>
 
 extern const uint16_t gbkTable[] asm("_binary_assets_gbk_bin_start");
 
@@ -22,11 +25,25 @@ void remember(std::vector<ReadingProgress>& history, const ReadingProgress& prog
 }
 
 const std::vector<ReadingProgress>& Reader::history() {
-    if (historyLoaded_) return history_;
-    historyLoaded_ = true;
-    File file = storage_.open(wereadSpace_ ? WeReadProgressPath : LocalProgressPath);
-    while (file && file.available()) {
+    if (historyLoaded_ || !storageMounted_) return history_;
+    const char* path = wereadSpace_ ? WeReadProgressPath : LocalProgressPath;
+    File file = storage_.open(path);
+    if (!file) {
+        // Only a missing file represents a new reading history.
+        const String mountedPath = String(y1hw::SdMountPath) + path;
+        struct stat info;
+        historyLoaded_ = stat(mountedPath.c_str(), &info) != 0 && errno == ENOENT;
+        return history_;
+    }
+    if (file.isDirectory()) return history_;
+    const size_t length = file.size();
+    while (file.position() < length) {
+        const size_t before = file.position();
         String record = file.readStringUntil('\n');
+        if (file.position() <= before) {
+            history_.clear();
+            return history_;
+        }
         if (record.endsWith("\r")) record.remove(record.length() - 1);
         const int split = record.indexOf('\t');
         if (split < 1) continue;
@@ -55,6 +72,7 @@ const std::vector<ReadingProgress>& Reader::history() {
         entry.path = record.substring(start);
         if (entry.path.startsWith("/")) remember(history_, entry);
     }
+    historyLoaded_ = true;
     return history_;
 }
 
@@ -69,6 +87,8 @@ void Reader::setSpace(bool weread) {
 }
 
 bool Reader::open(String path) {
+    const auto& recent = history();
+    if (!historyLoaded_) return false;
     close();
     String lower = path;
     lower.toLowerCase();
@@ -116,7 +136,6 @@ bool Reader::open(String path) {
     path_ = path;
     const char* recentKey = wereadSpace_ ? "wrRecent" : "recent";
     if (settings_.storage().getString(recentKey, "") != path) settings_.storage().putString(recentKey, path);
-    const auto& recent = history();
     const auto previous = std::find_if(recent.begin(), recent.end(), [&](const ReadingProgress& entry) {
         return entry.path == path;
     });
@@ -177,7 +196,7 @@ void Reader::close() {
 }
 
 void Reader::save() {
-    if (!ready() || (!comic_ && pages_.empty())) return;
+    if (!historyLoaded_ || path_.isEmpty() || !ready() || (!comic_ && pages_.empty())) return;
     accountTime(millis());
     checkpointAt_ = millis();
     const unsigned currentPercent = percent();

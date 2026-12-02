@@ -7,6 +7,7 @@
 
 class WifiStation {
 public:
+    static constexpr unsigned PasswordLimit = 64;
     void begin();
     void tick();
     bool connected() const { return WiFi.status() == WL_CONNECTED; }
@@ -21,7 +22,9 @@ public:
     String networkSsid(int index) const;
     int networkRssi(int index) const;
     bool networkSaved(int index) const;
+    bool networkOpen(int index) const;
     bool connectSaved(const String& ssid);
+    bool connectNew(const String& ssid, const String& password);
     void savedNetworks(std::vector<String>& ssids) const;
     bool provision(const String& ssid, const String& password);
     bool forget(const String& ssid);
@@ -33,12 +36,15 @@ private:
     SavedNetwork saved_[SlotCount];
     String scanSsids_[20];
     int scanRssis_[20]{};
+    bool scanOpen_[20]{};
     int scanCount_ = 0;
     bool scanning_ = false;
     bool connecting_ = false;
     String connectingSsid_;
+    SavedNetwork pendingSave_;
     uint32_t connectStarted_ = 0;
     void load();
     int savedSlot(const String& ssid) const;
+    void saveNetwork(const String& ssid, const String& password);
     bool connect(const String& ssid, const String& password);
 };

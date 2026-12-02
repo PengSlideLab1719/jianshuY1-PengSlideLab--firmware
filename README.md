@@ -1,6 +1,6 @@
 # 简书 Y1 固件
 
-正式版 **1.0.5**。完整安装包、固件镜像和安卓 App 可在 [GitHub Releases](https://github.com/PengSlideLab1719/jianshuY1-PengSlideLab--firmware/releases/latest) 下载。
+正式版 **1.0.9**。完整安装包、固件镜像和安卓 App 可在 [GitHub Releases](https://github.com/PengSlideLab1719/jianshuY1-PengSlideLab--firmware/releases/latest) 下载。
 
 适用于简书 Y1 墨水屏阅读器的第三方固件，基于 ESP32-S3 和 Arduino-ESP32。此仓库包含固件源码、编译资源，以及固件内置的离线传书网页。
 
@@ -13,11 +13,11 @@
 
 ## 网页安装
 
-1. 下载并解压 `Jianshu-Y1-1.0.5-Installer.zip`。
+1. 下载并解压 `Jianshu-Y1-1.0.9-InkFlasher-Installer.zip`。
 2. 用 USB 数据线将已开机的简书 Y1 连接到电脑，用 Chrome 或 Edge 打开 `双击安装固件.html`。
 3. 点击「连接并安装固件」，选择 Y1 的 USB 串口，等待写入和设备重启。
 
-安装器适用于标准分区布局的简书 Y1。安卓 App 需要 Android 10 或更高版本。
+安装器兼容 InkFlasher 分区布局。识别到本项目固件时会保留设备设置并升级。从原厂或其他固件迁移时，会擦除内部闪存并全新安装。两种方式均保留 SD 卡文件。安装包内的安卓 App 为 1.0.4，需要 Android 10 或更高版本。
 
 ## 编译
 

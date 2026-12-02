@@ -6,7 +6,7 @@
 enum class Setting : uint8_t {
     Size, Line, Paragraph, Margin, Indent, Alignment, Orientation, Invert, Weight,
     Progress, Hints, FrontFlip, SideFlip, FontScope, Picture, SystemPicture,
-    Sleep, Lock, BleWindow, Remote, ImmersiveLock, Microphone, MicChannel, HomeSpace, Count
+    Sleep, Lock, BleWindow, Remote, ImmersiveLock, Microphone, MicChannel, HomeSpace, FullRefresh, Count
 };
 
 struct SettingSpec {
@@ -30,6 +30,7 @@ class Settings {
 public:
     void begin();
     int get(Setting key) const;
+    unsigned fullRefreshPages() const;
     unsigned layoutChanges() const { return layoutChanges_; }
     unsigned revision() const { return revision_; }
     bool set(const SettingSpec& spec, int value);

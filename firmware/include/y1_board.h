@@ -15,6 +15,7 @@ constexpr int SdSck = 39;
 constexpr int SdMiso = 40;
 constexpr int SdMosi = 38;
 constexpr int SdCs = 47;
+constexpr char SdMountPath[] = "/sd";
 constexpr uint32_t SdHz = 20000000;
 constexpr int RtcSda = 7;
 constexpr int RtcScl = 6;
@@ -27,7 +28,8 @@ bool readUsbSenseMillivolts(unsigned& millivolts);
 constexpr int MicClock = 45;
 constexpr int MicData = 46;
 constexpr int StatusLedRed = 5;
-constexpr int StatusLeds[] = {StatusLedRed, 2, 4}; // Red, green, blue; active low.
+constexpr int StatusLedGreen = 2;
+constexpr int StatusLeds[] = {StatusLedRed, StatusLedGreen, 4}; // Red, green, blue; active low.
 constexpr int Keys[] = {17, 18, 43, 44, 42, 41, 8};
 constexpr const char* KeyNames[] = {
     "CONFIRM", "BACK", "PREV", "NEXT", "SIDE_UP", "SIDE_DOWN", "POWER"

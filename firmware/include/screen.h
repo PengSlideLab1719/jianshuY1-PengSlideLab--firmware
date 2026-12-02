@@ -35,8 +35,8 @@ public:
     bool image(const uint8_t* pixels, size_t size);
     void readPortraitPixels(int x, int y, int width, int height, uint8_t* colors) const;
     void drawPortraitPixels(int x, int y, int width, int height, const uint8_t* colors);
-    bool refresh(Y1Epd::Refresh mode = Y1Epd::Refresh::Frame) {
-        return panel_.refresh(mode);
+    bool refresh(Y1Epd::Refresh mode = Y1Epd::Refresh::Frame, unsigned fullRefreshPages = 0) {
+        return panel_.refresh(mode, fullRefreshPages);
     }
 
 private:

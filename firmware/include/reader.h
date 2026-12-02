@@ -25,6 +25,7 @@ public:
     void save();
     void setReading(bool active);
     void setSpace(bool weread);
+    void storageMounted() { storageMounted_ = true; }
     void checkpoint();
     const std::vector<ReadingProgress>& history();
     bool move(int direction);
@@ -69,6 +70,7 @@ private:
     String bookTitle_;
     std::vector<ReadingProgress> history_;
     ReadingProgress progress_;
+    bool storageMounted_ = false;
     bool historyLoaded_ = false;
     bool reading_ = false;
     bool progressDirty_ = false;

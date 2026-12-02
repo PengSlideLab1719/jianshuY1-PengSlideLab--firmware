@@ -28,6 +28,7 @@ const SettingSpec settingsSpec[] = {
     {Setting::Microphone, "microphone", "录音机", "PDM 麦克风（已安装时启用）", {"关闭", "开启"}, 2, 0},
     {Setting::MicChannel, "micChannel", "录音机", "麦克风声道", {"左", "右"}, 2, 0},
     {Setting::HomeSpace, "homeSpace", "阅读", "首页默认阅读空间", {"设备书架", "微信读书"}, 2, 0},
+    {Setting::FullRefresh, "fullRefresh", "墨水屏", "阅读全刷间隔", {"1 页", "5 页", "10 页", "20 页", "30 页", "50 页"}, 6, 3},
 };
 const size_t settingsCount = sizeof(settingsSpec) / sizeof(settingsSpec[0]);
 
@@ -58,6 +59,11 @@ void Settings::begin() {
 }
 
 int Settings::get(Setting key) const { return values_[static_cast<unsigned>(key)]; }
+
+unsigned Settings::fullRefreshPages() const {
+    const auto& spec = settingsSpec[static_cast<unsigned>(Setting::FullRefresh)];
+    return atoi(spec.options[get(Setting::FullRefresh)]);
+}
 
 bool Settings::set(const SettingSpec& spec, int value) {
     if (value < 0 || value >= spec.count) return false;

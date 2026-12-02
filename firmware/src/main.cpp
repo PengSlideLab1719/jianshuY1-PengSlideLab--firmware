@@ -45,7 +45,7 @@ enum class Page { Home, Books, Reader, Menu, Chapters, Settings, Fonts, Transfer
 enum class Dialog {
     None, PowerOff, Setting, Font, PageNumber, Percent, RecorderMenu, RecordingInfo,
     DeleteRecording, DeleteWeReadCache, Wallpaper, Favorite, Remote, DeleteImage, WeReadLogout,
-    LocalBookMenu, DeleteLocalBook, WeReadLocalMenu
+    LocalBookMenu, DeleteLocalBook, WeReadLocalMenu, WifiMethod, WifiPassword
 };
 enum class WeReadJob { Details, Download, Compare, Upload, Shelf, DownloadCatalog, OpenShelf, Covers, Pending, Apply };
 enum class WeReadShelfAction { OpenOrDownload, Details, Refresh, Cache, Login, Delete };
@@ -101,6 +101,11 @@ String currentImage;
 String message;
 bool currentWeread = false;
 bool waitingForWeRead = false;
+unsigned wifiMethod = 0;
+String wifiPassword;
+unsigned wifiKey = 0;
+unsigned wifiKeyLayout = 0;
+bool wifiPasswordVisible = false;
 bool wereadLocalFromOnlineMenu = false;
 unsigned wereadOnlineFocus = 0;
 bool wereadQrReady = false;
@@ -322,6 +327,7 @@ void enter(Page target, unsigned focus = 0) {
         focus = weread.books().empty() ? 0 : min(focus, unsigned(weread.books().size() - 1));
     reader.setReading(target == Page::Reader);
     page = target;
+    wifiPassword.clear();
     dialog = Dialog::None;
     selection = focus;
     message = offlineShelf ? "在线书架需要 Wi-Fi" : "";
@@ -585,6 +591,7 @@ void openWeReadLocal(bool fromOnlineMenu = false) {
 
 void showDialog(Dialog next) {
     reader.setReading(page == Page::Reader && next == Dialog::None);
+    if (dialog == Dialog::WifiPassword && next != dialog) wifiPassword.clear();
     dialog = next;
     message.clear();
     dirty = true;
@@ -751,7 +758,7 @@ String entry(unsigned index) {
                 (tab == 1 ? AppActions[index] : settingsGroups[index]);
         case Page::Wifi:
             if (index == wifiStation.networkCount()) return "重新扫描 Wi-Fi";
-            return String(wifiStation.networkSaved(index) ? "已保存  " : "需手机配网  ") +
+            return String(wifiStation.networkSaved(index) ? "已保存  " : "新网络  ") +
                 wifiStation.networkSsid(index) + "  " + String(wifiStation.networkRssi(index)) + " dBm";
         case Page::Settings:
             if (index >= options.size()) {
@@ -954,7 +961,58 @@ void drawNumberPad() {
     hints("取消", "选择", "左移", "右移");
 }
 
+constexpr unsigned WifiKeyColumns = 8;
+constexpr unsigned WifiKeyRows = 5;
+constexpr unsigned WifiCharacterCount = 36;
+constexpr char WifiCharacters[][WifiCharacterCount + 1] = {
+    "abcdefghijklmnopqrstuvwxyz0123456789",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ 012"
+};
+constexpr const char* WifiLayouts[] = {"小写", "大写", "符号"};
+
+void drawWifiPassword() {
+    constexpr int width = 528, height = 462, keyWidth = 62, keyHeight = 48;
+    const int left = (screen.width() - width) / 2;
+    const int top = (screen.height() - height) / 2 - 20;
+    screen.box(left, top, width, height);
+    screen.box(left + 2, top + 2, width - 4, height - 4, 1);
+    screen.centered(screen.width() / 2, top + 14, "输入 Wi-Fi 密码", 26, 0, true);
+    screen.bookLabel(left + 19, top + 52, wifiStation.networkSsid(selection), 21, width - 38);
+    screen.box(left + 19, top + 84, width - 38, 1, 3);
+    String visible = wifiPassword;
+    if (!wifiPasswordVisible) {
+        for (unsigned i = 0; i < visible.length(); ++i) visible.setCharAt(i, '*');
+    }
+    for (unsigned i = 0; i < visible.length(); i += 22) {
+        screen.bookLabel(left + 19, top + 97 + 24 * (i / 22), visible.substring(i, i + 22), 21, width - 38);
+    }
+    screen.label(left + 19, top + 173, WifiLayouts[wifiKeyLayout], 19);
+    screen.label(left + width - 138, top + 173, "侧键上下移动", 19);
+    const char* actions[] = {"切换", "退格", wifiPasswordVisible ? "隐藏" : "显示", "连接"};
+    for (unsigned i = 0; i < WifiKeyColumns * WifiKeyRows; ++i) {
+        const int x = left + 14 + (i % WifiKeyColumns) * keyWidth;
+        const int y = top + 200 + (i / WifiKeyColumns) * 50;
+        const bool active = i == wifiKey;
+        screen.box(x, y, keyWidth - 4, keyHeight - 4);
+        if (!active) screen.box(x + 1, y + 1, keyWidth - 6, keyHeight - 6, 1);
+        const int center = x + (keyWidth - 4) / 2;
+        if (i < WifiCharacterCount && WifiCharacters[wifiKeyLayout][i] != ' ') {
+            const unsigned char ch = WifiCharacters[wifiKeyLayout][i];
+            screen.glyph(center - screen.advance(ch, 22) / 2, y + 10, ch, 22, active ? 1 : 0);
+        } else {
+            const char* label = i < WifiCharacterCount ? "空格" : actions[i - WifiCharacterCount];
+            screen.centered(center, y + 11, label, 19, active ? 1 : 0);
+        }
+    }
+    hints("取消", "选择", "左移", "右移");
+}
+
 void drawDialog() {
+    if (dialog == Dialog::WifiPassword) {
+        drawWifiPassword();
+        return;
+    }
     if (dialog == Dialog::PageNumber || dialog == Dialog::Percent) {
         drawNumberPad();
         return;
@@ -969,6 +1027,20 @@ void drawDialog() {
     String value;
     bool adjustable = false;
     switch (dialog) {
+        case Dialog::WifiMethod: {
+            const char* actions[] = {wifiStation.networkOpen(selection) ? "设备直接连接" : "设备输入密码", "手机 App 配网"};
+            screen.box(x, y, width, height);
+            screen.box(x + 2, y + 2, width - 4, height - 4, 1);
+            screen.bookLabel(x + 25, y + 23, wifiStation.networkSsid(selection), 26, width - 50, true);
+            for (unsigned i = 0; i < 2; ++i) {
+                const int rowY = y + 77 + 43 * i;
+                if (i == wifiMethod) screen.box(x + 25, rowY, 4, 28);
+                screen.label(x + 44, rowY, actions[i], 23);
+            }
+            hints("取消", "确认", "上一项", "下一项");
+            return;
+        }
+        case Dialog::WifiPassword: return;
         case Dialog::PowerOff:
             heading = "关闭阅读器";
             value = "保存当前状态并关机？";
@@ -1194,7 +1266,7 @@ void render(bool fullRefresh = false) {
             }
             title("选择 Wi-Fi");
             screen.label(38, 119, wifiStation.statusText(), 21, 492);
-            screen.label(38, 151, "已保存的网络可直接连接，其他网络请用手机配网。", 17, 492);
+            screen.label(38, 151, "选择新网络后，可在设备上或用手机配网。", 17, 492);
             list(190);
             hints("返回", "连接", "上一项", "下一项");
             break;
@@ -1449,8 +1521,10 @@ void render(bool fullRefresh = false) {
     const bool needsFull = fullRefresh || changedView ||
         inverse != displayedInverse || (reading && readerNeedsFullRefresh) ||
         (turnedPage && (readingPageHasImage || displayedReadingPageHasImage));
-    const Refresh mode = needsFull ? Refresh::Full : Refresh::Frame;
-    if (screen.refresh(mode)) {
+    Refresh mode = Refresh::Frame;
+    if (needsFull) mode = Refresh::Full;
+    else if (reading) mode = turnedPage ? Refresh::ReaderTurn : Refresh::ReaderRedraw;
+    if (screen.refresh(mode, reading ? settings.fullRefreshPages() : 0)) {
         displayedPage = page;
         displayedTab = tab;
         displayedSelection = selection;
@@ -2247,16 +2321,19 @@ void previous() {
 
 bool mountCardStorage() {
     if (cardOk) return true;
-    constexpr uint32_t retryHz = 10000000;
-    for (uint32_t hz : {y1hw::SdHz, retryHz}) {
-        sdBus.begin(y1hw::SdSck, y1hw::SdMiso, y1hw::SdMosi, y1hw::SdCs);
-        cardOk = SD.begin(y1hw::SdCs, sdBus, hz, "/sd", 12, false);
+    digitalWrite(y1hw::SdCs, HIGH);
+    pinMode(y1hw::SdCs, OUTPUT);
+    sdBus.begin(y1hw::SdSck, y1hw::SdMiso, y1hw::SdMosi, y1hw::SdCs);
+    delay(25);
+    constexpr uint32_t frequencies[] = {y1hw::SdHz, 10000000, 4000000};
+    for (uint32_t hz : frequencies) {
+        if (hz != y1hw::SdHz) delay(80);
+        cardOk = SD.begin(y1hw::SdCs, sdBus, hz, y1hw::SdMountPath, 12, false);
         Serial.printf("Y1 SD mount hz=%lu ok=%d\n", static_cast<unsigned long>(hz), cardOk);
-        if (cardOk) break;
-        sdBus.end();
-        if (hz != retryHz) delay(80);
+        if (cardOk) return true;
     }
-    return cardOk;
+    sdBus.end();
+    return false;
 }
 
 bool mountCard(Screen::FontLoad fontLoad = Screen::FontLoad::Boot) {
@@ -2271,6 +2348,7 @@ bool mountCard(Screen::FontLoad fontLoad = Screen::FontLoad::Boot) {
     weread.begin(settings.storage(), SD);
     screen.loadFont(SD, settings.storage().getString("fontPath", ""),
         20 + 4 * settings.get(Setting::Size), fontLoad);
+    reader.storageMounted();
     cardInitialized = true;
     migrateTodoSnapshot();
     return true;
@@ -2502,8 +2580,8 @@ void confirm() {
                 message = wifiStation.connectSaved(wifiStation.networkSsid(selection)) ? "正在连接 Wi-Fi" : "连接失败";
                 if (waitingForWeRead) phone.start(180000);
             } else {
-                phone.start(180000);
-                message = "请连接手机 App 并选择此 Wi-Fi 配网";
+                wifiMethod = 0;
+                showDialog(Dialog::WifiMethod);
             }
             dirty = true;
             break;
@@ -2659,10 +2737,30 @@ bool deleteWeReadDownload(const String& id) {
     return false;
 }
 
+void connectSelectedWifi(const String& password) {
+    const bool started = wifiStation.connectNew(wifiStation.networkSsid(selection), password);
+    showDialog(Dialog::None);
+    if (!started) message = "连接失败";
+}
+
 void applyDialog() {
     const Dialog applied = dialog;
     showDialog(Dialog::None);
     switch (applied) {
+        case Dialog::WifiMethod:
+            if (wifiMethod == 1) {
+                phone.start(180000);
+                message = "请连接手机 App 并选择此 Wi-Fi 配网";
+            } else if (wifiStation.networkOpen(selection)) {
+                connectSelectedWifi(String());
+            } else {
+                wifiKey = 0;
+                wifiKeyLayout = 0;
+                wifiPasswordVisible = false;
+                showDialog(Dialog::WifiPassword);
+            }
+            break;
+        case Dialog::WifiPassword: break;
         case Dialog::PowerOff: powerOff(); break;
         case Dialog::Setting: {
             if (!settings.set(*editing, settingDraft)) {
@@ -2770,6 +2868,33 @@ void applyDialog() {
     }
 }
 
+void handleWifiPassword(Key key, bool front, int direction) {
+    if (key == Key::Two) {
+        if (wifiKey < WifiCharacterCount) {
+            if (wifiPassword.length() < WifiStation::PasswordLimit) wifiPassword += WifiCharacters[wifiKeyLayout][wifiKey];
+        } else {
+            switch (wifiKey - WifiCharacterCount) {
+                case 0: wifiKeyLayout = cycle(wifiKeyLayout + 1, 3); break;
+                case 1:
+                    if (!wifiPassword.isEmpty()) wifiPassword.remove(wifiPassword.length() - 1);
+                    break;
+                case 2: wifiPasswordVisible = !wifiPasswordVisible; break;
+                case 3:
+                    if (wifiPassword.length() >= 8) connectSelectedWifi(wifiPassword);
+                    else message = "密码至少 8 个字符";
+                    dirty = true;
+                    return;
+            }
+        }
+        message.clear();
+    } else if (front) {
+        wifiKey = wifiKey / WifiKeyColumns * WifiKeyColumns + cycle(int(wifiKey % WifiKeyColumns) + direction, WifiKeyColumns);
+    } else {
+        wifiKey = cycle(int(wifiKey / WifiKeyColumns) + direction, WifiKeyRows) * WifiKeyColumns + wifiKey % WifiKeyColumns;
+    }
+    dirty = true;
+}
+
 void handle(const Event& event) {
     lastInput = millis();
     if (event.key == Key::RecorderShortcut) {
@@ -2815,6 +2940,7 @@ void handle(const Event& event) {
     int direction = event.key == Key::Three || event.key == Key::Up ? -1 : 1;
     if (dialog != Dialog::None) {
         if (event.key == Key::One) showDialog(Dialog::None);
+        else if (dialog == Dialog::WifiPassword) handleWifiPassword(event.key, front, direction);
         else if (dialog == Dialog::Percent || dialog == Dialog::PageNumber) {
             if (event.key == Key::Two) {
                 if (jumpKey == 11) { applyDialog(); return; }
@@ -2831,6 +2957,10 @@ void handle(const Event& event) {
             dirty = true;
         }
         else if (event.key == Key::Two) applyDialog();
+        else if (dialog == Dialog::WifiMethod) {
+            wifiMethod = 1 - wifiMethod;
+            dirty = true;
+        }
         else if (dialog == Dialog::LocalBookMenu || dialog == Dialog::WeReadLocalMenu) {
             localBookAction = cycle(int(localBookAction) + direction, 2);
             dirty = true;
@@ -3135,6 +3265,7 @@ void setup() {
         if (lockedRecordingResult != Recorder::Result::None) message = recordingFeedback(lockedRecordingResult);
         lockedRecordingResult = Recorder::Result::None;
     }
+    if (!cardOk && message.isEmpty()) message = "无法读取 TF 卡";
     Serial.printf("Y1 system started reset=%d wake=%d SD=%d flash=%d EPD=%d\n",
                   int(resetReason), int(cause), cardOk, flashOk, panelOk);
     render(restorePage);
@@ -3312,7 +3443,7 @@ void loop() {
         }
     }
     if (page == Page::Wifi && selection > unsigned(wifiStation.networkCount())) selection = 0;
-    if (page == Page::Wifi && waitingForWeRead && wifiStation.connected()) {
+    if (page == Page::Wifi && waitingForWeRead && !wifiStation.connecting() && wifiStation.connected()) {
         waitingForWeRead = false;
         if (!wereadRetriedLogin && weread.hasSession()) startWeReadJob(wereadJob);
         else showWeReadLogin();

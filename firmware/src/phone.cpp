@@ -1,4 +1,5 @@
 #include "phone.h"
+#include "version.h"
 #include "wallpaper.h"
 #include "zlib_file.h"
 
@@ -489,6 +490,7 @@ void Phone::processCommand(const String& value) {
         if (!lockOnly_) {
             notify(event_, "wall zip");
             notify(event_, "wall flow");
+            notify(event_, "firmware " Y1_FIRMWARE_VERSION);
         }
         notify(lockOnly_ ? lockEvent_ : event_, "ready");
         if (!lockOnly_) {
