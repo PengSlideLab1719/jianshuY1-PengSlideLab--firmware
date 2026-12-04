@@ -1,4 +1,6 @@
 #include "library.h"
+#include <BookImport.h>
+#include <CrossMuxImage.h>
 #include "weread.h"
 
 #include <algorithm>
@@ -13,6 +15,21 @@ namespace {
 constexpr auto LocalFavoritePath = "/.y1-favorites";
 constexpr auto WeReadFavoritePath = "/WeRead/.favorites";
 
+bool drawImportedCover(fs::FS& storage, Screen& screen, const String& path, int x, int y, int mode) {
+    if (mode == 2) return false;
+    auto source = storage.open(path);
+    if (!source) return false;
+    const String pixels = path + ".y1img.cover." + String(source.size()) + "." + String(source.getLastWrite());
+    source.close();
+    constexpr int w = Library::CoverWidth, h = Library::CoverHeight;
+    if (drawCrossMuxImageCache(storage, screen, pixels, x, y, w, h, mode)) return true;
+    constexpr auto image = "/.y1-shelf-cover.part";
+    if (!BookImport::extractCover(storage, path, image)) return false;
+    const bool drawn = drawCrossMuxImage(storage, screen, image, x, y, w, h, mode, pixels, true);
+    storage.remove(image);
+    return drawn;
+}
+
 String fileTitle(const String& path) {
     const int slash = path.lastIndexOf('/');
     return path.substring(slash + 1, path.lastIndexOf('.'));
@@ -26,7 +43,7 @@ Library::~Library() {
 bool Library::isBook(const String& path) {
     String lower = path;
     lower.toLowerCase();
-    return lower.endsWith(".txt") || lower.endsWith(".epub") || lower.endsWith(".cbz");
+    return lower.endsWith(".txt") || lower.endsWith(".epub") || lower.endsWith(".cbz") || BookImport::accepts(lower);
 }
 
 void Library::collect(const String& folder, std::vector<ShelfBook>& books) {
@@ -112,14 +129,16 @@ String Library::drawCover(Screen& screen, const String& path, int x, int y, int 
             const bool ready = lower.endsWith(".epub") ? archive.readMetadata() : archive.openComic();
             if (archive.title().length()) preview->title = archive.title();
             preview->hasImage = ready && archive.cover(screen, x, y, CoverWidth, CoverHeight, mode);
-            if (preview->hasImage) {
-                if (!preview->pixels) preview->pixels = static_cast<uint8_t*>(ps_malloc(CoverWidth * CoverHeight / 4));
-                if (!preview->pixels) {
-                    preview->path.clear();
-                    return preview->title;
-                }
-                screen.readPortraitPixels(x, y, CoverWidth, CoverHeight, preview->pixels);
+        } else if (BookImport::accepts(lower)) {
+            preview->hasImage = drawImportedCover(storage_, screen, path, x, y, mode);
+        }
+        if (preview->hasImage) {
+            if (!preview->pixels) preview->pixels = static_cast<uint8_t*>(ps_malloc(CoverWidth * CoverHeight / 4));
+            if (!preview->pixels) {
+                preview->path.clear();
+                return preview->title;
             }
+            screen.readPortraitPixels(x, y, CoverWidth, CoverHeight, preview->pixels);
         }
     }
     if (preview->hasImage) {

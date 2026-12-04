@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "reader.h"
+#include <BookImport.h>
 #include "library.h"
 #include "transfer.h"
 #include "phone.h"
@@ -518,7 +519,7 @@ bool prepareWeReadQr() {
     return esp_qrcode_generate(&config, weread.qrUrl().c_str()) == ESP_OK && wereadQrReady;
 }
 
-void showBusyPopup(const char* heading);
+void showBusyPopup(const char* heading, Y1Epd::Refresh mode = Y1Epd::Refresh::Frame);
 
 void scanWeReadWifi() {
     showBusyPopup("正在扫描 Wi-Fi");
@@ -1186,10 +1187,10 @@ void drawBusyPopup(const char* heading, const String& detail = "请稍候") {
     screen.label((screen.width() - detailWidth) / 2, y + 84, detail, 21, detailWidth);
 }
 
-void showBusyPopup(const char* heading) {
+void showBusyPopup(const char* heading, Y1Epd::Refresh mode) {
     if (!panelOk) return;
     drawBusyPopup(heading);
-    screen.refresh(Y1Epd::Refresh::Frame);
+    screen.refresh(mode);
     dirty = true;
 }
 
@@ -1219,7 +1220,8 @@ void render(bool fullRefresh = false) {
         File image = SD.open(currentImage);
         screen.image(image, settings.get(Setting::SystemPicture));
     }
-    if (page != Page::WallpaperPreview) status();
+    const bool fullPageImage = reading && reader.fullPageImage();
+    if (page != Page::WallpaperPreview && !fullPageImage) status();
     switch (page) {
         case Page::Home: drawHome(); break;
         case Page::About: drawAbout(); break;
@@ -1436,6 +1438,10 @@ void render(bool fullRefresh = false) {
             break;
         }
         case Page::Reader: {
+            if (fullPageImage) {
+                readingPageHasImage = reader.draw(0, screen.height());
+                break;
+            }
             const bool showHints = settings.get(Setting::Hints);
             const bool progress = settings.get(Setting::Progress);
             const int footer = screen.height() - (showHints ? 51 : 0);
@@ -1634,10 +1640,13 @@ bool prepareBook(const String& book, uint32_t position = UINT32_MAX) {
     currentWeread = book.startsWith("/WeRead/");
     reader.setSpace(currentWeread);
     if (reader.ready() && reader.path() == book) return true;
+    // The synchronous import can outlast the idle timer. A full refresh puts
+    // the panel to sleep before SD work starts, including when resuming a book.
+    if (BookImport::accepts(book)) showBusyPopup("正在解析书籍", Y1Epd::Refresh::Full);
     screen.layout(settings.get(Setting::Orientation), settings.get(Setting::Invert));
     screen.useCustomFont(true);
     if (!reader.open(book)) {
-        message = "无法打开书籍";
+        message = reader.openError().length() ? reader.openError() : String("无法打开书籍");
         dirty = true;
         return false;
     }
@@ -1654,7 +1663,7 @@ void openBook(String book, bool rememberOrigin, bool compare, uint32_t position)
         readerReturnFocus = selection;
         readerReturnLocation = location;
     }
-    if (rememberOrigin && book.endsWith(".epub") && (!reader.ready() || reader.path() != book))
+    if (rememberOrigin && (!reader.ready() || reader.path() != book) && book.endsWith(".epub"))
         showBusyPopup("正在打开书籍");
     if (prepareBook(book, position))
         enterReaderWithFullRefresh();
@@ -2827,6 +2836,7 @@ void applyDialog() {
             if (reader.ready() && reader.path() == localBookTarget) reader.close();
             const bool deleted = SD.remove(localBookTarget);
             if (deleted) {
+                BookImport::invalidate(SD, localBookTarget);
                 removeLocalImageCaches(SD, localBookTarget);
                 if (settings.storage().getString("recent", "") == localBookTarget) settings.storage().remove("recent");
                 library.clearCovers();

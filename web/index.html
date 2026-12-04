@@ -132,7 +132,7 @@ const wallpaperActions = {
 };
 const pictureTasks = ['gallery', 'lock', 'off', 'temporary'];
 const fileTasks = {
-  books: {root: '/Books', kind: '书籍', extension: /\.(txt|epub|cbz)$/i},
+  books: {root: '/Books', kind: '书籍', extension: /\.(txt|epub|cbz|pdf|mobi)$/i},
   font: {root: '/Fonts', kind: '字体', extension: /\.(ttf|otf|y1font)$/i}
 };
 let fileFolder = '';
@@ -562,8 +562,8 @@ async function chooseTask(next) {
     else button.removeAttribute('aria-current');
   }
   uploadForm.hidden = task !== 'books' && task !== 'font';
-  select('#source-label').textContent = task === 'font' ? '选择 TTF 或 OTF 字体' : '选择 TXT、EPUB 或 CBZ';
-  source.accept = task === 'font' ? '.ttf,.otf,.y1font' : '.txt,.epub,.cbz';
+  select('#source-label').textContent = task === 'font' ? '选择 TTF 或 OTF 字体' : '选择 TXT、EPUB、CBZ、PDF 或 MOBI';
+  source.accept = task === 'font' ? '.ttf,.otf,.y1font' : '.txt,.epub,.cbz,.pdf,.mobi';
   source.multiple = task === 'books';
   source.value = '';
   imageForm.hidden = !pictureTasks.includes(task);

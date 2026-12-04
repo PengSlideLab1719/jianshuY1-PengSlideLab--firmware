@@ -30,6 +30,7 @@ private:
     void reset();
     bool ready(const char* phase, uint32_t timeoutMs, bool expectBusy = false);
     bool initialize(bool directUpdate);
-    bool powerOff();
+    enum class AfterPowerOff { Standby, DeepSleep };
+    bool powerOff(AfterPowerOff next);
 };
 

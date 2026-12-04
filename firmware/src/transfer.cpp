@@ -1,3 +1,4 @@
+#include <BookImport.h>
 #include "transfer.h"
 #include "archive.h"
 #include "wallpaper.h"
@@ -269,7 +270,11 @@ void Transfer::uploadDone() {
         error(500, "无法保存文件");
         return;
     }
-    if (previous) storage_.remove(UploadPrevious);
+    BookImport::invalidate(storage_, path);
+    if (previous) {
+        storage_.remove(UploadPrevious);
+        if (BookImport::accepts(path)) removeLocalImageCaches(storage_, path);
+    }
     json(200, "{}");
 }
 
@@ -283,6 +288,7 @@ void Transfer::modify() {
         const String to = server_.arg("to");
         if (!dataPath(to)) { error(400, "目标路径无效"); return; }
         ok = !storage_.exists(to) && storage_.rename(path, to);
+        if (ok) { BookImport::invalidate(storage_, path); BookImport::invalidate(storage_, to); }
     } else {
         File file = storage_.open(path);
         const bool directory = file && file.isDirectory();
@@ -292,6 +298,7 @@ void Transfer::modify() {
         else {
             ok = storage_.remove(path);
             if (ok && path.substring(0, 7).equalsIgnoreCase("/Books/")) {
+                BookImport::invalidate(storage_, path);
                 removeLocalImageCaches(storage_, path);
                 auto& preferences = settings_.storage();
                 if (preferences.getString("recent", "").equalsIgnoreCase(path)) preferences.remove("recent");

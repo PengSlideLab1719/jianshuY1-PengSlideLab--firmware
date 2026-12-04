@@ -63,15 +63,10 @@ class ImageToFramebufferDecoder {
   static bool validateAndStoreDimensions(int64_t width, int64_t height, ImageDimensions& out, const char* format);
 
  protected:
-  // Size validation helpers. The cap bounds decode TIME, not memory: both decoders
-  // stream (JPEG in MCU bands at 1/2..1/8 coarse scale, PNG scanline-by-scanline
-  // with its own width-based row-buffer guard), so RAM never scales with source
-  // area. 8 MP admits real-world ebook covers (KDP recommends 1600x2560 and
-  // 2000x3000) while keeping a worst-case single decode in single-digit seconds;
-  // the row callbacks yield periodically so a long decode cannot starve the idle
-  // task's watchdog.
+  // JPEG and PNG downscale while decoding. Allow a 600-dpi A4 original;
+  // individual codecs still enforce their row buffer and dimension limits.
   static constexpr int64_t MAX_SOURCE_DIMENSION = INT16_MAX;
-  static constexpr int64_t MAX_SOURCE_PIXELS = 8388608;  // 8 MP (e.g. 2048 * 4096)
+  static constexpr int64_t MAX_SOURCE_PIXELS = 40LL * 1024 * 1024;
 
   void warnUnsupportedFeature(const std::string& feature, const std::string& imagePath);
 };

@@ -20,6 +20,7 @@ public:
     Reader(Screen& screen, Settings& settings, fs::FS& storage)
         : screen_(screen), settings_(settings), storage_(storage), archive_(storage) {}
     bool open(String path);
+    const String& openError() const { return openError_; }
     bool setOffset(uint32_t offset);
     void close();
     void save();
@@ -43,6 +44,7 @@ public:
     String meter() const;
     String chapter() const;
     size_t pageNumber() const { return current_ + 1; }
+    bool fullPageImage() const;
     bool isComic() const { return comic_; }
     size_t pageCount() const { return comic_ ? archive_.pictureCount() : pages_.size(); }
     bool indexComplete() const { return complete_; }
@@ -57,6 +59,7 @@ private:
     int byteAt(uint32_t offset);
     int bodyTop() const { return 47; }
     int bodyBottom() const;
+    void resetPages();
     void seekContent(uint32_t offset);
     void restorePosition(uint32_t offset);
     void accountTime(uint32_t now);
@@ -67,6 +70,7 @@ private:
     File source_;
     String path_;
     String imageDirectory_;
+    String openError_;
     String bookTitle_;
     std::vector<ReadingProgress> history_;
     ReadingProgress progress_;
@@ -89,6 +93,7 @@ private:
     uint8_t cache_[4096]{};
     bool complete_ = false;
     bool comic_ = false;
+    bool separateCover_ = false;
     bool gbk_ = false;
     bool wereadSpace_ = false;
 };

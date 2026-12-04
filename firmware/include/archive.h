@@ -27,6 +27,7 @@ struct Illustration {
     uint32_t offset;
     uint32_t after;
     String path;
+    bool fullPage = false;
 };
 
 struct Ruby {
@@ -37,11 +38,13 @@ class BookArchive {
 public:
     explicit BookArchive(fs::FS& storage) : storage_(storage) {}
     ~BookArchive() { close(); }
-    bool open(const String& path);
+    bool open(const String& path, const String& sourcePath = {});
     void close();
     bool extractEpub(const String& destination, std::vector<Chapter>& chapters, const String& progressMap = "",
                      EpubProgressChapters* progressChapters = nullptr);
     bool readMetadata();
+    bool hasSeparateCover() const;
+    bool drawFullPage(Screen& screen, const Illustration* image, int mode);
     String readSmallEntry(const String& name, size_t limit);
     bool openComic();
     bool picture(Screen& screen, size_t index, int x, int y, int w, int h, int mode);
@@ -65,6 +68,7 @@ private:
     mz_zip_archive zip_{};
     fs::FS& storage_;
     File zipFile_;
+    String sourcePath_;
     bool opened_ = false;
     std::vector<Image> images_;
     std::vector<Illustration> illustrations_;
@@ -75,7 +79,7 @@ private:
     String cover_;
     String packagePath();
     bool drawImage(Screen& screen, unsigned index, int x, int y, int w, int h, int mode,
-                   bool cache);
+                   bool cache, bool enlarge = false);
     bool xml(const String& name, void* work, void (*open)(void*, const char*, const char**),
              void (*close)(void*, const char*), void (*text)(void*, const char*, int));
 };

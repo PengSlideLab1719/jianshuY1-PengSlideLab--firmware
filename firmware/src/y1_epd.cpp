@@ -138,17 +138,24 @@ bool Y1Epd::initialize(bool directUpdate) {
     return ready("init", 500);
 }
 
-bool Y1Epd::powerOff() {
+bool Y1Epd::powerOff(AfterPowerOff next) {
     if (!powered_) return true;
     const uint8_t zero = 0;
     command(0x02, &zero, 1);
     delay(5);
     powered_ = false;
-    return ready("power off", 5000);
+    if (!ready("power off", 5000)) return false;
+    if (next == AfterPowerOff::DeepSleep) {
+        // The next physical refresh runs initialize(), which wakes the panel by hardware reset.
+        constexpr uint8_t sleepKey = 0xa5;
+        command(0x07, &sleepKey, 1);
+        Serial.println("EPD: panel deep sleep sent");
+    }
+    return true;
 }
 
 void Y1Epd::idle() {
-    if (powered_ && millis() - refreshedAt_ >= PanelHoldMs && !powerOff()) {
+    if (powered_ && millis() - refreshedAt_ >= PanelHoldMs && !powerOff(AfterPowerOff::DeepSleep)) {
         displayedValid_ = false;
         updatesSinceFull = UnknownPanelState;
     }
@@ -225,7 +232,7 @@ bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages) {
     // Only DU stays powered between draws. Changing to GC requires a reset.
     const bool reuse = directUpdate && powered_;
     if (!reuse) {
-        if (!powerOff() || !initialize(directUpdate)) {
+        if (!powerOff(AfterPowerOff::Standby) || !initialize(directUpdate)) {
             updatesSinceFull = UnknownPanelState;
             displayedValid_ = false;
             return false;
@@ -268,7 +275,8 @@ bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages) {
     }
     const bool keptPowered = directUpdate && refreshed && mode != Refresh::LockNotice;
     if (keptPowered) refreshedAt_ = millis();
-    const bool success = (keptPowered || powerOff()) && refreshed;
+    const auto next = refreshed ? AfterPowerOff::DeepSleep : AfterPowerOff::Standby;
+    const bool success = (keptPowered || powerOff(next)) && refreshed;
     displayedValid_ = success && displayed_;
     if (displayedValid_) memcpy(displayed_, frame_, y1hw::GrayFrameBytes);
     if (!success) {

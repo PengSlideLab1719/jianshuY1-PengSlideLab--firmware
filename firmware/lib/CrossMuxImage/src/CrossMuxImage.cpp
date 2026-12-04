@@ -59,7 +59,7 @@ bool drawCrossMuxImageCache(fs::FS& storage, Screen& screen, const String& path,
 }
 
 bool drawCrossMuxImage(fs::FS& storage, Screen& screen, const String& path, int x, int y, int w, int h,
-                       int mode, const String& cachePath) {
+                       int mode, const String& cachePath, bool enlarge) {
     if (mode == 2 || path.isEmpty()) return false;
     File file = storage.open(path);
     if (!file) return false;
@@ -71,10 +71,11 @@ bool drawCrossMuxImage(fs::FS& storage, Screen& screen, const String& path, int 
     ImageDimensions dimensions{};
     if (!probe.getDimensions(dimensions) && !decoder->getDimensions(path.c_str(), dimensions)) return false;
 
-    const float scale = std::min(1.0f, std::min(float(w) / dimensions.width, float(h) / dimensions.height));
     RenderConfig config{};
-    config.maxWidth = std::max(1, int(dimensions.width * scale));
-    config.maxHeight = std::max(1, int(dimensions.height * scale));
+    const int width = enlarge ? w : std::min(w, int(dimensions.width));
+    const int height = enlarge ? h : std::min(h, int(dimensions.height));
+    config.maxWidth = std::max(1, std::min(width, int(int64_t(height) * dimensions.width / dimensions.height)));
+    config.maxHeight = std::max(1, std::min(height, int(int64_t(width) * dimensions.height / dimensions.width)));
     config.x = x + (w - config.maxWidth) / 2;
     config.y = y + (h - config.maxHeight) / 2;
     config.useExactDimensions = true;

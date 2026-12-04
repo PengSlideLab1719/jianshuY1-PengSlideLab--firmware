@@ -1,5 +1,7 @@
 # 第三方声明
 
+- `firmware/lib/BookImport/` 的 PDF、MOBI、ZIP 和 PNG 处理代码来自 [CrossPoint Reader 的 PDF/MOBI 导入实现](https://github.com/mr-tbot/crosspoint-reader/tree/f5856a02e079cbf72112041a1c021d2bf7eac553/lib)，使用 MIT 许可证（见该目录的 `LICENSE`）。Y1 使用项目已有的 miniz、SD 文件接口和 EPUB 阅读器。
+
 - `firmware/lib/CrossMuxImage/` 和 `firmware/lib/CrossMuxProgress/` 包含来自 CrossMux 的图像转换和微信读书进度解析代码。各目录内的 `LICENSE` 保留 MIT 授权和版权声明。图像代码来源版本及 Y1 适配说明见 `firmware/lib/CrossMuxImage/UPSTREAM.txt`。
 - `firmware/lib/JPEGDEC/` 和 `firmware/lib/AnimatedGIF/` 来自 Larry Bank 和 BitBank Software，使用 Apache License 2.0。JPEGDEC 的来源版本和 CrossMux 补丁见其目录内的 `UPSTREAM.txt`。PNGdec 1.1.6 由 PlatformIO 按 `firmware/platformio.ini` 下载，同样使用 Apache License 2.0。
 - `firmware/lib/LowZag/` 使用 MIT。`firmware/lib/miniz/` 保留随附的许可证。`firmware/include/stb_image.h` 和 `firmware/include/stb_truetype.h` 保留文件末尾的双许可条款。

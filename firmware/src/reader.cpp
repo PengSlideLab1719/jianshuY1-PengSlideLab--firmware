@@ -1,4 +1,5 @@
 #include "reader.h"
+#include <BookImport.h>
 #include "weread.h"
 #include "y1_board.h"
 
@@ -13,6 +14,8 @@ constexpr const char* LocalProgressPath = "/.y1-reader-positions";
 constexpr const char* WeReadProgressPath = "/WeRead/.reader-positions";
 constexpr const char* LocalBookTextPath = "/.y1-open-book.txt";
 constexpr const char* WeReadBookTextPath = "/WeRead/.open-book.txt";
+// An EXTH-only cover has no byte position in the original MOBI body.
+constexpr uint32_t CoverPosition = UINT32_MAX - 1;
 constexpr uint32_t CheckpointMs = 120000;
 
 void remember(std::vector<ReadingProgress>& history, const ReadingProgress& progress) {
@@ -87,23 +90,32 @@ void Reader::setSpace(bool weread) {
 }
 
 bool Reader::open(String path) {
+    openError_.clear();
     const auto& recent = history();
     if (!historyLoaded_) return false;
     close();
     String lower = path;
     lower.toLowerCase();
-    if (lower.endsWith(".epub") || lower.endsWith(".cbz")) {
-        if (!archive_.open(WeReadClient::archivePath(storage_, path))) return false;
-        if (lower.endsWith(".epub")) {
+    const bool imported = BookImport::accepts(lower);
+    String importedPath;
+    if (imported && !BookImport::prepare(storage_, path, importedPath, openError_)) {
+        close();
+        return false;
+    }
+    if (imported || lower.endsWith(".epub") || lower.endsWith(".cbz")) {
+        const String archivePath = imported ? importedPath : WeReadClient::archivePath(storage_, path);
+        if (!archive_.open(archivePath, imported ? path : archivePath)) { close(); return false; }
+        if (!lower.endsWith(".cbz")) {
             const String bookTextPath = wereadSpace_ ? WeReadClient::prepareEpubText(storage_, path) : String(LocalBookTextPath);
             const String progressMapPath = wereadSpace_ ? WeReadClient::cacheFile(storage_, path, "progress.map") : String();
             EpubProgressChapters progressChapters;
             if (!archive_.extractEpub(bookTextPath, chapters_, progressMapPath, wereadSpace_ ? &progressChapters : nullptr)) {
-                archive_.close();
+                close();
                 return false;
             }
             if (wereadSpace_) WeReadClient::indexEpub(storage_, path, chapters_, progressChapters);
             source_ = storage_.open(bookTextPath);
+            separateCover_ = lower.endsWith(".mobi") && archive_.hasSeparateCover();
         } else comic_ = archive_.openComic();
     } else {
         source_ = storage_.open(WeReadClient::textPath(storage_, path));
@@ -164,9 +176,8 @@ bool Reader::open(String path) {
             }
         }
     }
-    pages_.assign(1, start_);
-    complete_ = false;
-    restorePosition(progress_.offset);
+    resetPages();
+    restorePosition(separateCover_ && previous == recent.end() ? CoverPosition : progress_.offset);
     return true;
 }
 
@@ -186,6 +197,7 @@ void Reader::close() {
     imageDirectory_.clear();
     bookTitle_.clear();
     comic_ = false;
+    separateCover_ = false;
     path_ = "";
     pages_.clear();
     chapters_.clear();
@@ -249,7 +261,7 @@ String Reader::title() const {
 
 unsigned Reader::percent() const {
     if (comic_) return static_cast<unsigned>((current_ + 1) * 100 / archive_.pictureCount());
-    if (!length_ || pages_.empty()) return 0;
+    if (position_ == CoverPosition || !length_ || pages_.empty()) return 0;
     if (complete_ && current_ + 1 == pages_.size()) return 100;
     return static_cast<unsigned>((uint64_t(position_) * 100) / length_);
 }
@@ -260,6 +272,7 @@ String Reader::meter() const {
 }
 
 String Reader::chapter() const {
+    if (position_ == CoverPosition) return "封面";
     if (comic_ || chapters_.empty() || pages_.empty()) return "";
     const auto location = position_;
     auto next = std::upper_bound(chapters_.begin(), chapters_.end(), location,
@@ -317,6 +330,7 @@ int Reader::bodyBottom() const {
 }
 
 uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* hasImage) {
+    const auto pageStart = offset;
     const int fontSize = 20 + 4 * settings_.get(Setting::Size);
     const int noteSize = max(11, fontSize / 2);
     const int lineHeight = fontSize + 5 + 5 * settings_.get(Setting::Line);
@@ -344,6 +358,9 @@ uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* 
     const int picture = settings_.get(Setting::Picture);
     for (int y = top; y + fontSize <= bottom && offset < length_;) {
         const auto* image = archive_.illustration(offset);
+        if (image && image->fullPage && picture != 2) {
+            return offset == pageStart ? image->after : offset;
+        }
         const bool cachedImage = imageDirectory_.length() && byteAt(offset) == '\f';
         if (image || cachedImage) {
             if (picture != 2) {
@@ -419,7 +436,20 @@ uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* 
     return offset;
 }
 
+bool Reader::fullPageImage() const {
+    if (comic_ || current_ >= pages_.size() || settings_.get(Setting::Picture) == 2) return false;
+    if (pages_[current_] == CoverPosition) return true;
+    const auto* image = archive_.illustration(pages_[current_]);
+    return image && image->fullPage;
+}
+
 bool Reader::draw(int top, int bottom) {
+    if (fullPageImage()) {
+        const auto* image = archive_.illustration(pages_[current_]);
+        if (!archive_.drawFullPage(screen_, image, settings_.get(Setting::Picture)))
+            screen_.centered(screen_.width() / 2, screen_.height() / 2, "图片加载失败", 24);
+        return true;
+    }
     if (comic_) {
         const int imageWidth = screen_.width() - 28;
         const int imageHeight = bottom - top;
@@ -442,20 +472,32 @@ void Reader::indexMore(unsigned budget) {
     }
 }
 
+void Reader::resetPages() {
+    pages_.clear();
+    if (separateCover_ && settings_.get(Setting::Picture) != 2) pages_.push_back(CoverPosition);
+    pages_.push_back(start_);
+    complete_ = false;
+}
+
 void Reader::seekContent(uint32_t offset) {
     while (!complete_ && pages_.back() <= offset) {
         indexMore(1);
         if ((pages_.size() & 63) == 0) yield();
     }
-    auto next = std::upper_bound(pages_.begin(), pages_.end(), offset);
-    current_ = next == pages_.begin() ? 0 : next - pages_.begin() - 1;
+    const auto firstBody = pages_.begin() + (pages_.front() == CoverPosition);
+    auto next = std::upper_bound(firstBody, pages_.end(), offset);
+    current_ = next - pages_.begin() - 1;
 }
 
 void Reader::restorePosition(uint32_t offset) {
     if (comic_) {
         current_ = min(archive_.pictureCount() - 1, static_cast<size_t>(offset));
         position_ = current_;
+    } else if (offset == CoverPosition && pages_.front() == CoverPosition) {
+        current_ = 0;
+        position_ = offset;
     } else {
+        if (offset == CoverPosition) offset = start_;
         position_ = constrain(offset, start_, max(start_, length_ - 1));
         seekContent(position_);
     }
@@ -484,7 +526,7 @@ bool Reader::jump(unsigned percent) {
     if (!ready() || percent > 100) return false;
     const auto origin = position_;
     const uint32_t extent = comic_ ? archive_.pictureCount() - 1 : length_;
-    restorePosition(uint64_t(extent) * percent / 100);
+    restorePosition(!percent && separateCover_ ? CoverPosition : uint64_t(extent) * percent / 100);
     if (position_ != origin) jumpOrigin_ = origin;
     return true;
 }
@@ -518,7 +560,6 @@ bool Reader::returnFromJump() {
 
 void Reader::reflow() {
     if (!ready() || comic_) return;
-    pages_.assign(1, start_);
-    complete_ = false;
-    seekContent(position_);
+    resetPages();
+    restorePosition(position_);
 }

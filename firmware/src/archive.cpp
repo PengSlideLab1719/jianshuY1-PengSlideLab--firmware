@@ -160,6 +160,7 @@ struct Body {
     bool inNote = false;
     int ignoring = 0;
     bool headingText = false;
+    bool hasText = false;
     bool space = false;
     bool lineEmpty = true;
     bool cellEnded = false;
@@ -237,7 +238,7 @@ struct Body {
             const char* source = property(attrs, !strcmp(tag, "img") ? "src" : "xlink:href");
             if (!*source) source = property(attrs, "href");
             if (*source) page.illustrations.push_back({uint32_t(start), uint32_t(page.file.position()),
-                                                      resolve(page.document, source)});
+                                                      resolve(page.document, source), !strcmp(property(attrs, "data-y1-page"), "1")});
         }
         if (!strcmp(tag, "rt")) {
             page.ruby.baseEnd = page.file.position();
@@ -282,6 +283,11 @@ struct Body {
                 page.putSpace();
                 if (page.headingText && !page.inNote) page.heading += ' ';
             }
+            // A non-breaking space is often the only text between MOBI scans.
+            for (const char* p = start; !page.hasText && p < chars;) {
+                if (chars - p >= 2 && uint8_t(p[0]) == 0xc2 && uint8_t(p[1]) == 0xa0) p += 2;
+                else page.hasText = true;
+            }
             page.put(start, chars - start);
             if (page.headingText && !page.inNote && page.heading.length() < 180)
                 page.heading.concat(start, chars - start);
@@ -321,8 +327,9 @@ bool drawImageFile(fs::FS& storage, Screen& screen, const String& path, int x, i
            drawCrossMuxImage(storage, screen, path, x, y, w, h, mode, pixels);
 }
 
-bool BookArchive::open(const String& path) {
+bool BookArchive::open(const String& path, const String& sourcePath) {
     close();
+    sourcePath_ = sourcePath.length() ? sourcePath : path;
     zipFile_ = storage_.open(path);
     if (!zipFile_ || zipFile_.isDirectory()) return false;
     zip_.m_pIO_opaque = &zipFile_;
@@ -339,6 +346,7 @@ bool BookArchive::open(const String& path) {
 void BookArchive::close() {
     if (opened_) mz_zip_reader_end(&zip_);
     zipFile_.close();
+    sourcePath_.clear();
     mz_zip_zero_struct(&zip_);
     opened_ = false;
     images_.clear();
@@ -426,6 +434,7 @@ bool BookArchive::extractEpub(const String& destination, std::vector<Chapter>& c
         progressMap = storage_.open(progressMapPath, FILE_WRITE);
     }
     std::vector<Chapter> documents, anchors;
+    const bool mobi = sourcePath_.substring(sourcePath_.lastIndexOf('.') + 1).equalsIgnoreCase("mobi");
     for (const auto& id : package.spine) {
         auto found = std::find_if(package.items.begin(), package.items.end(), [&](const Item& item) { return item.id == id; });
         if (found == package.items.end()) continue;
@@ -433,10 +442,30 @@ bool BookArchive::extractEpub(const String& destination, std::vector<Chapter>& c
         const String document = resolve(opf, found->path.c_str());
         Body body(file, document, illustrations_, ruby_, tableDividers_, anchors,
                   progressMap ? &progressMap : nullptr, chapters.size());
+        const size_t firstImage = illustrations_.size();
         const bool parsed = xml(document, &body, Body::start, Body::end, Body::text);
         if (body.failed) { file.close(); storage_.remove(destination); return false; }
         if (file.position() == offset) continue;
         if (!parsed) body.newline();
+        if (mobi && parsed && !body.hasText && firstImage < illustrations_.size()) {
+            // Assign whitespace to the adjacent scan without moving saved text offsets.
+            illustrations_[firstImage].offset = offset;
+            for (size_t i = firstImage; i < illustrations_.size(); ++i) {
+                illustrations_[i].fullPage = true;
+                illustrations_[i].after = i + 1 < illustrations_.size() ? illustrations_[i + 1].offset : file.position();
+            }
+        } else if (mobi && parsed) {
+            // Some comics put the title/credits and a run of scans in one chapter.
+            // Keep single illustrations and pairs with the surrounding prose.
+            for (size_t first = firstImage; first < illustrations_.size();) {
+                size_t end = first + 1;
+                while (end < illustrations_.size() && illustrations_[end - 1].after == illustrations_[end].offset) ++end;
+                if (end - first >= 3) {
+                    for (size_t i = first; i < end; ++i) illustrations_[i].fullPage = true;
+                }
+                first = end;
+            }
+        }
         body.heading.trim();
         if (body.heading.isEmpty()) body.heading = "章节 " + String(chapters.size() + 1);
         documents.push_back({document, offset, uint32_t(chapters.size())});
@@ -488,6 +517,17 @@ bool BookArchive::extractEpub(const String& destination, std::vector<Chapter>& c
     }
     storage_.remove(destination);
     return false;
+}
+
+bool BookArchive::hasSeparateCover() const {
+    return cover_.length() && std::none_of(illustrations_.begin(), illustrations_.end(),
+        [&](const Illustration& image) { return image.path == cover_; });
+}
+
+bool BookArchive::drawFullPage(Screen& screen, const Illustration* image, int mode) {
+    const String& path = image ? image->path : cover_;
+    const int index = mz_zip_reader_locate_file(&zip_, path.c_str(), nullptr, 0);
+    return index >= 0 && drawImage(screen, index, 0, 0, screen.width(), screen.height(), mode, true, true);
 }
 
 bool BookArchive::openComic() {
@@ -555,13 +595,13 @@ bool BookArchive::illustration(Screen& screen, const Illustration& image, int x,
 }
 
 bool BookArchive::drawImage(Screen& screen, unsigned index, int x, int y, int w, int h, int mode,
-                            bool cache) {
+                            bool cache, bool enlarge) {
     if (mode == 2) return false;
     String cachePath;
     mz_zip_archive_file_stat entry{};
     if (cache && mz_zip_reader_file_stat(&zip_, index, &entry)) {
         // The ZIP already stores this content identifier. Replacing a picture invalidates its pixels.
-        cachePath = imageCachePath(zipFile_.path(), w, h) + "." + String(entry.m_crc32, HEX);
+        cachePath = imageCachePath(sourcePath_, w, h) + (enlarge ? ".fit." : ".") + String(entry.m_crc32, HEX);
     }
     if (drawCrossMuxImageCache(storage_, screen, cachePath, x, y, w, h, mode)) return true;
 
@@ -574,7 +614,7 @@ bool BookArchive::drawImage(Screen& screen, unsigned index, int x, int y, int w,
     };
     const bool extracted = mz_zip_reader_extract_to_callback(&zip_, index, write, &image, 0);
     image.close();
-    const bool drawn = extracted && drawCrossMuxImage(storage_, screen, imagePath, x, y, w, h, mode, cachePath);
+    const bool drawn = extracted && drawCrossMuxImage(storage_, screen, imagePath, x, y, w, h, mode, cachePath, enlarge);
     storage_.remove(imagePath);
     if (!drawn) {
         mz_zip_archive_file_stat stat{};
