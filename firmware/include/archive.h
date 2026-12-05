@@ -47,9 +47,7 @@ public:
     bool drawFullPage(Screen& screen, const Illustration* image, int mode);
     String readSmallEntry(const String& name, size_t limit);
     bool openComic();
-    bool picture(Screen& screen, size_t index, int x, int y, int w, int h, int mode);
-    bool picture(Screen& screen, size_t index, int x, int y, int w, int h, int mode,
-                 bool cache);
+    bool drawComicPage(Screen& screen, size_t index, int mode);
     size_t pictureCount() const { return images_.size(); }
     const String& title() const { return title_; }
     const String& author() const { return author_; }

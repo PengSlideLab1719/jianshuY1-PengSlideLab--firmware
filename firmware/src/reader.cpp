@@ -437,7 +437,8 @@ uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* 
 }
 
 bool Reader::fullPageImage() const {
-    if (comic_ || current_ >= pages_.size() || settings_.get(Setting::Picture) == 2) return false;
+    if (comic_) return true;
+    if (current_ >= pages_.size() || settings_.get(Setting::Picture) == 2) return false;
     if (pages_[current_] == CoverPosition) return true;
     const auto* image = archive_.illustration(pages_[current_]);
     return image && image->fullPage;
@@ -445,18 +446,11 @@ bool Reader::fullPageImage() const {
 
 bool Reader::draw(int top, int bottom) {
     if (fullPageImage()) {
-        const auto* image = archive_.illustration(pages_[current_]);
-        if (!archive_.drawFullPage(screen_, image, settings_.get(Setting::Picture)))
+        const int mode = settings_.get(Setting::Picture);
+        const bool drawn = comic_ ? archive_.drawComicPage(screen_, current_, mode)
+            : archive_.drawFullPage(screen_, archive_.illustration(pages_[current_]), mode);
+        if (!drawn)
             screen_.centered(screen_.width() / 2, screen_.height() / 2, "图片加载失败", 24);
-        return true;
-    }
-    if (comic_) {
-        const int imageWidth = screen_.width() - 28;
-        const int imageHeight = bottom - top;
-        const int pictureMode = settings_.get(Setting::Picture);
-        if (!archive_.picture(screen_, current_, 14, top, imageWidth, imageHeight, pictureMode, true)) {
-            screen_.centered(screen_.width() / 2, (top + bottom) / 2, "图片", 28);
-        }
         return true;
     }
     bool hasImage = false;

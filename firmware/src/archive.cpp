@@ -434,7 +434,9 @@ bool BookArchive::extractEpub(const String& destination, std::vector<Chapter>& c
         progressMap = storage_.open(progressMapPath, FILE_WRITE);
     }
     std::vector<Chapter> documents, anchors;
-    const bool mobi = sourcePath_.substring(sourcePath_.lastIndexOf('.') + 1).equalsIgnoreCase("mobi");
+    const auto extension = sourcePath_.substring(sourcePath_.lastIndexOf('.') + 1);
+    const bool mobi = extension.equalsIgnoreCase("mobi");
+    const bool localEpub = !progressChapters && extension.equalsIgnoreCase("epub");
     for (const auto& id : package.spine) {
         auto found = std::find_if(package.items.begin(), package.items.end(), [&](const Item& item) { return item.id == id; });
         if (found == package.items.end()) continue;
@@ -447,7 +449,7 @@ bool BookArchive::extractEpub(const String& destination, std::vector<Chapter>& c
         if (body.failed) { file.close(); storage_.remove(destination); return false; }
         if (file.position() == offset) continue;
         if (!parsed) body.newline();
-        if (mobi && parsed && !body.hasText && firstImage < illustrations_.size()) {
+        if ((mobi || localEpub) && parsed && !body.hasText && firstImage < illustrations_.size()) {
             // Assign whitespace to the adjacent scan without moving saved text offsets.
             illustrations_[firstImage].offset = offset;
             for (size_t i = firstImage; i < illustrations_.size(); ++i) {
@@ -548,19 +550,15 @@ bool BookArchive::openComic() {
     return !images_.empty();
 }
 
-bool BookArchive::picture(Screen& screen, size_t index, int x, int y, int w, int h, int mode) {
-    return picture(screen, index, x, y, w, h, mode, false);
-}
-
-bool BookArchive::picture(Screen& screen, size_t index, int x, int y, int w, int h, int mode,
-                          bool cache) {
-    return index < images_.size() && drawImage(screen, images_[index].index, x, y, w, h, mode, cache);
+bool BookArchive::drawComicPage(Screen& screen, size_t index, int mode) {
+    return index < images_.size() &&
+        drawImage(screen, images_[index].index, 0, 0, screen.width(), screen.height(), mode, true, true);
 }
 
 bool BookArchive::cover(Screen& screen, int x, int y, int w, int h, int mode) {
     const int index = cover_.length() ? mz_zip_reader_locate_file(&zip_, cover_.c_str(), nullptr, 0) : -1;
     if (index >= 0) return drawImage(screen, index, x, y, w, h, mode, false);
-    if (!images_.empty()) return picture(screen, 0, x, y, w, h, mode);
+    if (!images_.empty()) return drawImage(screen, images_.front().index, x, y, w, h, mode, false);
     return false;
 }
 
