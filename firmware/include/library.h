@@ -2,6 +2,7 @@
 
 #include <array>
 #include "archive.h"
+#include "reading_mode.h"
 
 struct ShelfBook {
     String path;
@@ -17,7 +18,7 @@ public:
     ~Library();
     static bool isBook(const String& path);
     std::vector<ShelfBook> catalog(bool readAuthors, const String& root = "/Books");
-    std::vector<String> favorites(bool weread = false);
+    std::vector<String> favorites(ReadingMode mode);
     bool toggleFavorite(const String& path);
     String drawCover(Screen& screen, const String& path, int x, int y, int mode);
     bool hasCover(const String& path, int mode) const;

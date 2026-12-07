@@ -81,14 +81,15 @@ std::vector<ShelfBook> Library::catalog(bool readAuthors, const String& root) {
     return books;
 }
 
-std::vector<String> Library::favorites(bool weread) {
+std::vector<String> Library::favorites(ReadingMode mode) {
     std::vector<String> selected;
-    File file = storage_.open(weread ? WeReadFavoritePath : LocalFavoritePath);
+    File file = storage_.open(mode == ReadingMode::WeRead ? WeReadFavoritePath : LocalFavoritePath);
     while (file && file.available()) {
         String record = file.readStringUntil('\n');
         if (record.endsWith("\r")) record.remove(record.length() - 1);
         if (record.length() < 3 || record[1] != '/') continue;
         String path = record.substring(1);
+        if (modeForBookPath(path.c_str()) != mode) continue;
         const auto previous = std::find(selected.begin(), selected.end(), path);
         if (record[0] == '+' && previous == selected.end()) selected.push_back(path);
         else if (record[0] == '-' && previous != selected.end()) selected.erase(previous);
@@ -101,10 +102,10 @@ std::vector<String> Library::favorites(bool weread) {
 
 bool Library::toggleFavorite(const String& path) {
     if (path.isEmpty()) return false;
-    const bool weread = path.startsWith("/WeRead/");
-    const auto saved = favorites(weread);
+    const auto mode = modeForBookPath(path.c_str());
+    const auto saved = favorites(mode);
     const bool added = std::find(saved.begin(), saved.end(), path) == saved.end();
-    File log = storage_.open(weread ? WeReadFavoritePath : LocalFavoritePath, FILE_APPEND);
+    File log = storage_.open(mode == ReadingMode::WeRead ? WeReadFavoritePath : LocalFavoritePath, FILE_APPEND);
     if (!log) return false;
     const String record = String(added ? '+' : '-') + path + '\n';
     return log.print(record) == record.length();

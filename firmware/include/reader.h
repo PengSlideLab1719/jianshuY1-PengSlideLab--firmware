@@ -5,6 +5,7 @@
 #include "screen.h"
 #include "settings.h"
 #include "archive.h"
+#include "reading_mode.h"
 
 struct ReadingProgress {
     String path;
@@ -22,21 +23,24 @@ public:
     bool open(String path);
     const String& openError() const { return openError_; }
     bool setOffset(uint32_t offset);
+    void alignSyncedParagraphEnd();
     void close();
     void save();
     void setReading(bool active);
-    void setSpace(bool weread);
+    void setMode(ReadingMode mode);
     void storageMounted() { storageMounted_ = true; }
     void checkpoint();
     const std::vector<ReadingProgress>& history();
-    bool move(int direction);
+    bool move(int direction, bool wrap = true);
     bool jump(unsigned percent);
+    void goToTextEdge(bool last);
     bool jumpPage(unsigned page);
     bool jumpChapter(unsigned chapter);
     bool returnFromJump();
     bool canReturnFromJump() const { return jumpOrigin_ != UINT32_MAX; }
     void reflow();
     void indexMore(unsigned pages);
+    bool beginTextMeasurement(File file);
     bool draw(int top, int bottom);
     const String& path() const { return path_; }
     uint32_t textOffset() const { return position_; }
@@ -95,5 +99,5 @@ private:
     bool comic_ = false;
     bool separateCover_ = false;
     bool gbk_ = false;
-    bool wereadSpace_ = false;
+    ReadingMode mode_ = ReadingMode::Local;
 };

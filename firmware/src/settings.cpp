@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "reading_mode.h"
 
 const char* const settingsGroups[] = {"阅读", "墨水屏", "休眠与电源", "连接", "录音机", "关于", "反馈与支持"};
 const size_t settingsGroupCount = sizeof(settingsGroups) / sizeof(settingsGroups[0]);
@@ -27,7 +28,8 @@ const SettingSpec settingsSpec[] = {
     {Setting::ImmersiveLock, "immersiveLock", "休眠与电源", "沉浸式锁屏", {"关闭", "开启"}, 2, 0},
     {Setting::Microphone, "microphone", "录音机", "PDM 麦克风（已安装时启用）", {"关闭", "开启"}, 2, 0},
     {Setting::MicChannel, "micChannel", "录音机", "麦克风声道", {"左", "右"}, 2, 0},
-    {Setting::HomeSpace, "homeSpace", "阅读", "首页默认阅读空间", {"设备书架", "微信读书"}, 2, 0},
+    {Setting::HomeSpace, "homeSpace", "阅读", "首页默认阅读模式",
+        {ReadingModeNames[0], ReadingModeNames[1], ReadingModeNames[2]}, 3, 0},
     {Setting::FullRefresh, "fullRefresh", "墨水屏", "阅读全刷间隔", {"1 页", "5 页", "10 页", "20 页", "30 页", "50 页"}, 6, 3},
 };
 const size_t settingsCount = sizeof(settingsSpec) / sizeof(settingsSpec[0]);

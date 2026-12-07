@@ -8,27 +8,15 @@
 
 #include <HTTPClient.h>
 #include <MD5Builder.h>
-#include <WiFiClientSecure.h>
+#include "online_tls.h"
 #include <expat.h>
 #include <mbedtls/sha256.h>
 #include <algorithm>
 #include <errno.h>
 #include <time.h>
 
-extern const uint8_t WeReadCertificateBundle[] asm("_binary_x509_crt_bundle_start");
-
 namespace {
-class WeReadTlsClient : public WiFiClientSecure {
-public:
-    WeReadTlsClient() {
-        // Arduino rebuilds a shared CA index whenever setCACertBundle is called.
-        static const bool bundleInstalled = [this] {
-            setCACertBundle(WeReadCertificateBundle);
-            return true;
-        }();
-        _use_ca_bundle = bundleInstalled;
-    }
-};
+using WeReadTlsClient = OnlineTlsClient;
 
 constexpr char Host[] = "https://weread.qq.com";
 constexpr char UserAgent[] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "

@@ -29,7 +29,7 @@ void remember(std::vector<ReadingProgress>& history, const ReadingProgress& prog
 
 const std::vector<ReadingProgress>& Reader::history() {
     if (historyLoaded_ || !storageMounted_) return history_;
-    const char* path = wereadSpace_ ? WeReadProgressPath : LocalProgressPath;
+    const char* path = mode_ == ReadingMode::WeRead ? WeReadProgressPath : LocalProgressPath;
     File file = storage_.open(path);
     if (!file) {
         // Only a missing file represents a new reading history.
@@ -73,20 +73,19 @@ const std::vector<ReadingProgress>& Reader::history() {
             }
         }
         entry.path = record.substring(start);
-        if (entry.path.startsWith("/")) remember(history_, entry);
+        if (entry.path.startsWith("/") && modeForBookPath(entry.path.c_str()) == mode_) remember(history_, entry);
     }
     historyLoaded_ = true;
     return history_;
 }
 
-void Reader::setSpace(bool weread) {
-    if (wereadSpace_ == weread) return;
-    if (ready()) save();
-    wereadSpace_ = weread;
+void Reader::setMode(ReadingMode mode) {
+    if (mode_ == mode) return;
+    close();
+    mode_ = mode;
     history_.clear();
     historyLoaded_ = false;
     progress_ = {};
-    path_.clear();
 }
 
 bool Reader::open(String path) {
@@ -94,6 +93,7 @@ bool Reader::open(String path) {
     const auto& recent = history();
     if (!historyLoaded_) return false;
     close();
+    const bool wereadSpace = mode_ == ReadingMode::WeRead;
     String lower = path;
     lower.toLowerCase();
     const bool imported = BookImport::accepts(lower);
@@ -106,20 +106,20 @@ bool Reader::open(String path) {
         const String archivePath = imported ? importedPath : WeReadClient::archivePath(storage_, path);
         if (!archive_.open(archivePath, imported ? path : archivePath)) { close(); return false; }
         if (!lower.endsWith(".cbz")) {
-            const String bookTextPath = wereadSpace_ ? WeReadClient::prepareEpubText(storage_, path) : String(LocalBookTextPath);
-            const String progressMapPath = wereadSpace_ ? WeReadClient::cacheFile(storage_, path, "progress.map") : String();
+            const String bookTextPath = wereadSpace ? WeReadClient::prepareEpubText(storage_, path) : String(LocalBookTextPath);
+            const String progressMapPath = wereadSpace ? WeReadClient::cacheFile(storage_, path, "progress.map") : String();
             EpubProgressChapters progressChapters;
-            if (!archive_.extractEpub(bookTextPath, chapters_, progressMapPath, wereadSpace_ ? &progressChapters : nullptr)) {
+            if (!archive_.extractEpub(bookTextPath, chapters_, progressMapPath, wereadSpace ? &progressChapters : nullptr)) {
                 close();
                 return false;
             }
-            if (wereadSpace_) WeReadClient::indexEpub(storage_, path, chapters_, progressChapters);
+            if (wereadSpace) WeReadClient::indexEpub(storage_, path, chapters_, progressChapters);
             source_ = storage_.open(bookTextPath);
             separateCover_ = lower.endsWith(".mobi") && archive_.hasSeparateCover();
         } else comic_ = archive_.openComic();
     } else {
         source_ = storage_.open(WeReadClient::textPath(storage_, path));
-        if (wereadSpace_ && lower.endsWith(".txt")) {
+        if (wereadSpace && lower.endsWith(".txt")) {
             imageDirectory_ = WeReadClient::cacheFile(storage_, path, "image-");
             String tocPath = WeReadClient::cacheFile(storage_, path, "toc");
             if (tocPath.isEmpty()) tocPath = path.substring(0, path.length() - 4) + ".toc";
@@ -139,6 +139,9 @@ bool Reader::open(String path) {
                 bookTitle_ = source_.readStringUntil('\n');
                 bookTitle_.trim();
             }
+        } else if (source_ && mode_ == ReadingMode::Fanqie) {
+            bookTitle_ = source_.readStringUntil('\n');
+            bookTitle_.trim();
         }
     }
     if (!ready() || (!comic_ && (source_.isDirectory() || !source_.size()))) {
@@ -146,7 +149,7 @@ bool Reader::open(String path) {
         return false;
     }
     path_ = path;
-    const char* recentKey = wereadSpace_ ? "wrRecent" : "recent";
+    const char* recentKey = modeRecentKey(mode_);
     if (settings_.storage().getString(recentKey, "") != path) settings_.storage().putString(recentKey, path);
     const auto previous = std::find_if(recent.begin(), recent.end(), [&](const ReadingProgress& entry) {
         return entry.path == path;
@@ -189,6 +192,16 @@ bool Reader::setOffset(uint32_t offset) {
     return true;
 }
 
+void Reader::alignSyncedParagraphEnd() {
+    // Both bytes of a TXT paragraph separator represent the same cloud cursor. If the
+    // screen breaks between them, prefer the page whose first position is that cursor.
+    if (current_ + 1 < pages_.size() && pages_[current_ + 1] == position_ + 1 &&
+        byteAt(position_) == '\n' && byteAt(position_ + 1) == '\n') {
+        setOffset(position_ + 1);
+        save();
+    }
+}
+
 void Reader::close() {
     setReading(false);
     if (ready() && path_.length()) save();
@@ -214,7 +227,7 @@ void Reader::save() {
     const unsigned currentPercent = percent();
     if (!progressDirty_ && progress_.offset == position_ && progress_.percent == currentPercent &&
         progress_.jumpOrigin == jumpOrigin_) return;
-    File log = storage_.open(wereadSpace_ ? WeReadProgressPath : LocalProgressPath, FILE_APPEND);
+    File log = storage_.open(mode_ == ReadingMode::WeRead ? WeReadProgressPath : LocalProgressPath, FILE_APPEND);
     if (!log) return;
     const String record = String(position_) + '\t' + String(progress_.pages) + '\t' +
         String(progress_.seconds) + '\t' + String(currentPercent) + '\t' +
@@ -458,6 +471,19 @@ bool Reader::draw(int top, int bottom) {
     return hasImage;
 }
 
+// Dedicated read-only paginator: no recent-book or position writes.
+bool Reader::beginTextMeasurement(File file) {
+    close();
+    if (!file || !file.size()) return false;
+    mode_ = ReadingMode::Fanqie;
+    source_ = file;
+    length_ = source_.size(); cached_ = 0; cacheStart_ = UINT32_MAX;
+    start_ = byteAt(0) == 0xef && byteAt(1) == 0xbb && byteAt(2) == 0xbf ? 3 : 0;
+    gbk_ = false; // Fanqie saves UTF-8 text.
+    resetPages();
+    return true;
+}
+
 void Reader::indexMore(unsigned budget) {
     while (!complete_ && budget--) {
         const uint32_t end = pageEnd(pages_.back(), false, bodyTop(), bodyBottom());
@@ -497,15 +523,26 @@ void Reader::restorePosition(uint32_t offset) {
     }
 }
 
-bool Reader::move(int direction) {
+// Open adjacent downloaded chapters at an actual page boundary, not at a magic byte offset.
+void Reader::goToTextEdge(bool last) {
+    if (last) while (!complete_) { indexMore(16); yield(); }
+    current_ = last ? pages_.size() - 1 : 0;
+    position_ = pages_[current_];
+    jumpOrigin_ = UINT32_MAX;
+    progressDirty_ = true;
+}
+
+bool Reader::move(int direction, bool wrap) {
     if (!ready()) return false;
     if (direction < 0 && current_ == 0) {
+        if (!wrap) return false;
         while (!complete_) { indexMore(16); delay(1); }
         if (pageCount() <= 1) return false;
         current_ = pageCount() - 1;
     } else {
         if (direction > 0 && current_ + 1 >= pageCount() && !comic_) indexMore(1);
         if (direction > 0 && current_ + 1 >= pageCount()) {
+            if (!wrap) return false;
             if (pageCount() <= 1) return false;
             current_ = 0;
         } else current_ += direction;
