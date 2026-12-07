@@ -332,17 +332,24 @@ FanqieBook FanqieClient::bookById(const String& id) const {
     return book;
 }
 
-std::vector<FanqieBook> FanqieClient::cachedBooks() const {
+std::vector<FanqieBook> FanqieClient::cachedBooks(bool checkPreviews) const {
     std::vector<FanqieBook> books;
     auto root = storage_->open(CacheRoot);
     if (!root || !root.isDirectory()) return books;
     for (auto dir = root.openNextFile(); dir; dir = root.openNextFile()) {
-        if (!dir.isDirectory()) continue;
+        if (!dir.isDirectory() || !validBookId(dir.name())) continue;
+        bool hasChapter = false, preview = false;
         for (auto file = dir.openNextFile(); file; file = dir.openNextFile()) {
             if (!cachedText(file)) continue;
-            books.push_back(bookById(dir.name()));
-            break;
+            hasChapter = true;
+            if (!checkPreviews) break;
+            uint8_t prefix[sizeof(PreviewPrefix) - 1];
+            if (file.read(prefix, sizeof(prefix)) == sizeof(prefix) && !std::memcmp(prefix, PreviewPrefix, sizeof(prefix))) {
+                preview = true;
+                break;
+            }
         }
+        if (hasChapter) { books.push_back(bookById(dir.name())); books.back().containsPreview = preview; }
     }
     std::sort(books.begin(), books.end(), [](const auto& a, const auto& b) { return a.title.compareTo(b.title) < 0; });
     return books;

@@ -3618,6 +3618,45 @@ bool deleteWeReadDownload(const String& id) {
     return false;
 }
 
+String fanqiePhoneDownloads() {
+    if (!cardOk || fanqieJobActive || fanqieCoverBusy) return {};
+    String rows = "[";
+    for (const auto& book : fanqie.cachedBooks(true)) {
+        if (rows.length() > 1) rows += ',';
+        rows += "{\"id\":" + jsonString(book.id) + ",\"title\":" + jsonString(book.title) +
+            ",\"preview\":" + (book.containsPreview ? "true" : "false") + '}';
+    }
+    return rows + ']';
+}
+
+bool removeFanqieBook(const FanqieBook& book) {
+    if (!cardOk || fanqieJobActive || (fanqieCoverBusy && fanqieCoverBook.id == book.id)) return false;
+    const String prefix = "/Fanqie/" + book.id + '/';
+    const bool reading = reader.ready() && reader.path().startsWith(prefix);
+    if (reading) reader.close();
+    fqPages.invalidate();
+    if (!fanqie.deleteDownload(book)) return false;
+    const char* key = modeRecentKey(ReadingMode::Fanqie);
+    if (settings.storage().getString(key, "").startsWith(prefix)) settings.storage().remove(key);
+    if (page == Page::FanqieCache || (page == Page::FanqieCachedCatalog && fanqieBook.id == book.id) ||
+        (page == Page::FanqieProgress && fanqieSyncBook.id == book.id) ||
+        (reading && (page == Page::Reader || page == Page::Menu || page == Page::Chapters))) {
+        openFanqieCache(fanqieCacheFocus);
+        fanqieCacheFocus = selection;
+    } else if (page == Page::Recent && readingMode == ReadingMode::Fanqie) openShelf(Page::Recent, selection);
+    fanqieCoverView = Page::Reader;
+    dirty = true;
+    return true;
+}
+
+bool deleteFanqiePhoneDownload(const String& id) {
+    if (!cardOk || fanqieJobActive || fanqieCoverBusy) return false;
+    for (const auto& book : fanqie.cachedBooks()) {
+        if (book.id == id) return removeFanqieBook(book);
+    }
+    return false;
+}
+
 void connectSelectedWifi(const String& password) {
     const bool started = wifiStation.connectNew(wifiStation.networkSsid(selection), password);
     showDialog(Dialog::None);
@@ -3736,16 +3775,7 @@ void applyDialog() {
                 message = "封面下载中，请稍后再试";
                 break;
             }
-            const String prefix = String("/Fanqie/") + fanqieCacheTarget.id + '/';
-            if (reader.ready() && reader.path().startsWith(prefix)) reader.close();
-            fqPages.invalidate();
-            const bool deleted = cardOk && fanqie.deleteDownload(fanqieCacheTarget);
-            auto& storage = settings.storage();
-            const char* recentKey = modeRecentKey(ReadingMode::Fanqie);
-            if (deleted && storage.getString(recentKey, "").startsWith(prefix)) storage.remove(recentKey);
-            openFanqieCache(fanqieCacheFocus);
-            fanqieCacheFocus = selection;
-            fanqieCoverView = Page::Reader;
+            const bool deleted = removeFanqieBook(fanqieCacheTarget);
             message = deleted ? "已删除" : "删除失败";
             break;
         }
@@ -4201,6 +4231,7 @@ void setup() {
     phone.onFontSelection(applyReaderFont);
     phone.onFontDeletion(deleteReaderFont);
     phone.onWeReadDownloads(weReadDownloads, deleteWeReadDownload);
+    phone.onFanqieDownloads(fanqiePhoneDownloads, deleteFanqiePhoneDownload);
     transfer.onFontDeletion(deleteReaderFont);
     settings.begin();
     if (timerPoll) {

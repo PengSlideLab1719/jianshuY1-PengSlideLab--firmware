@@ -340,6 +340,7 @@ void Phone::readResource(uint8_t id, const String& resource) {
     else if (resource == "recordings") readText_ = fileList(storage_, "/Recordings", FileKind::Recording);
     else if (resource == "hotspot") readText_ = transfer_.active() ? transfer_.token() : "closed";
     else if (resource == "weread downloads" && weReadDownloads_) readText_ = weReadDownloads_();
+    else if (resource == "fanqie downloads" && fanqieDownloads_) readText_ = fanqieDownloads_();
     else if (resource == "gallery") readText_ = fileList(storage_, "/Pictures", FileKind::Picture);
     else if (resource == "fonts") {
         const String activeFont = settings_.storage().getString("fontPath", "");
@@ -575,6 +576,9 @@ void Phone::processCommand(const String& value) {
     else if (value.startsWith("delete weread ")) {
         const bool deleted = deleteWeReadDownload_ && deleteWeReadDownload_(value.substring(14));
         notify(event_, deleted ? "ok delete weread" : "error delete weread");
+    } else if (value.startsWith("delete fanqie ")) {
+        const bool deleted = deleteFanqieDownload_ && deleteFanqieDownload_(value.substring(14));
+        notify(event_, deleted ? "ok delete fanqie" : "error delete fanqie");
     } else if (value.startsWith("delete picture ")) {
         const String name = value.substring(15);
         const bool deleted = fileName(name, FileKind::Picture) && storage_.remove("/Pictures/" + name);

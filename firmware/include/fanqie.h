@@ -13,6 +13,7 @@ struct FanqieBook {
     String id;
     String title;
     String cover;
+    bool containsPreview = false;
 };
 
 struct FanqieChapter {
@@ -68,7 +69,7 @@ public:
     const String& qrUrl() const { return qrUrl_; }
     const String& error() const { return error_; }
     const std::vector<FanqieBook>& shelf() const { return shelf_; }
-    std::vector<FanqieBook> cachedBooks() const;
+    std::vector<FanqieBook> cachedBooks(bool checkPreviews = false) const;
     bool deleteDownload(const FanqieBook& book);
     FanqieBook bookById(const String& id) const;
     const std::vector<FanqieChapter>& chapters() const { return chapters_; }

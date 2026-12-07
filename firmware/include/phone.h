@@ -28,6 +28,10 @@ public:
         deleteWeReadDownload_ = remove;
     }
     bool takeRecordingsChanged();
+    void onFanqieDownloads(String (*list)(), bool (*remove)(const String&)) {
+        fanqieDownloads_ = list;
+        deleteFanqieDownload_ = remove;
+    }
     bool takeGalleryChanged();
     int takePageTurns();
     void connectRemote(bool pairing);
@@ -84,6 +88,8 @@ private:
     bool (*deleteFont_)(const String&) = nullptr;
     String (*weReadDownloads_)() = nullptr;
     bool (*deleteWeReadDownload_)(const String&) = nullptr;
+    String (*fanqieDownloads_)() = nullptr;
+    bool (*deleteFanqieDownload_)(const String&) = nullptr;
     const char* uploadKind_ = nullptr;
     uint32_t wallpaperReplyAt_ = 0;
     size_t expectedBytes_ = 0, receivedBytes_ = 0;
