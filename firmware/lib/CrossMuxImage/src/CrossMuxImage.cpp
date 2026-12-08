@@ -60,7 +60,7 @@ bool drawCrossMuxImageCache(fs::FS& storage, Screen& screen, const String& path,
 }
 
 bool drawCrossMuxImage(fs::FS& storage, Screen& screen, const String& path, int x, int y, int w, int h,
-                       int mode, const String& cachePath, bool enlarge, const char* entryName) {
+                       int mode, const String& cachePath, bool enlarge, const char* entryName, bool paint) {
     if (mode == 2 || path.isEmpty()) return false;
     File file = storage.open(path);
     if (!file) return false;
@@ -86,7 +86,7 @@ bool drawCrossMuxImage(fs::FS& storage, Screen& screen, const String& path, int 
     const String temporary = cachePath.isEmpty() ? String() : cachePath + ".part";
     if (!temporary.isEmpty() && storage.exists(temporary)) storage.remove(temporary);
     config.cachePath = temporary.c_str();
-    GfxRenderer renderer(screen, mode == 1);
+    GfxRenderer renderer(screen, mode == 1, paint);
     bool drawn = isExtra && extra.draw(file, renderer, config);
     if (probe.isProgressiveJpeg()) {
         drawn = drawProgressiveImage(file, dimensions, renderer, config);

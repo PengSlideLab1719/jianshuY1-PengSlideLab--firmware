@@ -102,11 +102,29 @@ bool Reader::open(String path, void (*progress)(unsigned, unsigned)) {
     lower.toLowerCase();
     const bool imported = BookImport::accepts(lower);
     String importedPath;
-    if (imported && !BookImport::prepare(storage_, path, importedPath, openError_, progress)) {
-        close();
-        return false;
-    }
-    if (imported || lower.endsWith(".epub") || lower.endsWith(".cbz")) {
+    if (lower.endsWith(".pdf") && !BookImport::findPrepared(storage_, path, importedPath)) {
+        pdf_.reset(new (std::nothrow) PdfPages(storage_, path));
+        if (!pdf_ || !pdf_->open(openError_)) { close(); return false; }
+        screen_.layout(settings_.get(Setting::Orientation), settings_.get(Setting::Invert));
+        screen_.useCustomFont(true);
+        if (!pdf_->prepareOpening(screen_, inlineImageWidth(), inlineImageHeight(), settings_.get(Setting::Picture), progress)) {
+            openError_ = "无法准备 PDF 页面，请检查 SD 卡空间后重开";
+            close();
+            return false;
+        }
+        const uint32_t saved = previous == recent.end() ? 0 : previous->offset;
+        const unsigned page = pdfposition::encoded(saved) ? min(pdfposition::page(saved), pdf_->count() - 1) : 0;
+        if (!loadPdfPage(page)) { close(); return false; }
+        bookTitle_ = pdf_->title();
+        for (unsigned pg = 0; pg < pdf_->count(); pg += 10) {
+            const unsigned last = min(pg + 10, pdf_->count());
+            chapters_.push_back({"第 " + String(pg + 1) + "–" + String(last) + " 页", pdfposition::pack(pg, 0)});
+        }
+    } else if (imported || lower.endsWith(".epub") || lower.endsWith(".cbz")) {
+        if (imported && importedPath.isEmpty() && !BookImport::prepare(storage_, path, importedPath, openError_, progress)) {
+            close();
+            return false;
+        }
         const String archivePath = imported ? importedPath : WeReadClient::archivePath(storage_, path);
         if (!archive_.open(archivePath, imported ? path : archivePath)) { close(); return false; }
         if (!lower.endsWith(".cbz")) {
@@ -164,6 +182,10 @@ bool Reader::open(String path, void (*progress)(unsigned, unsigned)) {
     if (settings_.storage().getString(recentKey, "") != path) settings_.storage().putString(recentKey, path);
     progress_ = previous == recent.end() ? ReadingProgress{} : *previous;
     progress_.path = path;
+    if (!pdf_ && lower.endsWith(".pdf")) {
+        if (pdfposition::encoded(progress_.offset)) progress_.offset = 0;
+        if (pdfposition::encoded(progress_.jumpOrigin)) progress_.jumpOrigin = UINT32_MAX;
+    }
     jumpOrigin_ = progress_.jumpOrigin;
     progressDirty_ = recent.empty() || recent.front().path != path;
     if (comic_) {
@@ -191,6 +213,7 @@ bool Reader::open(String path, void (*progress)(unsigned, unsigned)) {
     resetPages();
     if (!pageCacheBase_.isEmpty()) loadPageCache();
     restorePosition(separateCover_ && previous == recent.end() ? CoverPosition : progress_.offset);
+    if (pdf_ && !pdfposition::encoded(jumpOrigin_)) jumpOrigin_ = UINT32_MAX;
     return true;
 }
 
@@ -216,6 +239,8 @@ void Reader::close() {
     setReading(false);
     if (ready() && path_.length()) save();
     source_.close();
+    pdf_.reset();
+    pdfPage_ = 0;
     cacheReadFailed_ = false;
     pageCacheBase_.clear();
     pageCachePath_.clear();
@@ -237,6 +262,7 @@ void Reader::close() {
 void Reader::save() {
     if (!historyLoaded_ || path_.isEmpty() || !ready() || (!comic_ && pages_.empty())) return;
     savePageCache();
+    if (pdf_) pdf_->checkpoint();
     accountTime(millis());
     checkpointAt_ = millis();
     const unsigned currentPercent = percent();
@@ -274,6 +300,7 @@ void Reader::setReading(bool active) {
     else {
         accountTime(now);
         savePageCache();
+        if (pdf_) pdf_->checkpoint();
     }
     reading_ = active;
 }
@@ -292,6 +319,7 @@ String Reader::title() const {
 
 unsigned Reader::percent() const {
     if (comic_) return static_cast<unsigned>((current_ + 1) * 100 / archive_.pictureCount());
+    if (pdf_) return (pdfPage_ + 1) * 100 / pdf_->count();
     if (archive_.extending()) return progress_.percent;
     if (position_ == CoverPosition || !length_ || pages_.empty()) return 0;
     if (complete_ && current_ + 1 == pages_.size()) return 100;
@@ -299,6 +327,7 @@ unsigned Reader::percent() const {
 }
 
 String Reader::meter() const {
+    if (pdf_) return String(percent()) + "%   " + String(pageNumber()) + " / " + String(pageCount());
     if (archive_.extending()) return String(current_ + 1) + " / 计算中";
     return String(percent()) + "%   " + String(current_ + 1) + " / " +
         (complete_ ? String(pageCount()) : String("计算中"));
@@ -307,7 +336,7 @@ String Reader::meter() const {
 String Reader::chapter() const {
     if (position_ == CoverPosition) return "封面";
     if (comic_ || chapters_.empty() || pages_.empty()) return "";
-    const auto location = position_;
+    const auto location = pdf_ ? pdfposition::pack(pdfPage_, 0) : position_;
     auto next = std::upper_bound(chapters_.begin(), chapters_.end(), location,
         [](uint32_t offset, const Chapter& chapter) { return offset < chapter.position; });
     return next == chapters_.begin() ? chapters_.front().name : (next - 1)->name;
@@ -363,6 +392,9 @@ int Reader::bodyBottom() const {
         (settings_.get(Setting::Progress) ? 36 : 15);
 }
 
+int Reader::inlineImageWidth() const { return screen_.width() - 2 * (20 + 12 * settings_.get(Setting::Margin)); }
+int Reader::inlineImageHeight() const { return (bodyBottom() - bodyTop()) * 3 / 5; }
+
 uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* hasImage) {
     const auto pageStart = offset;
     const int fontSize = 20 + 4 * settings_.get(Setting::Size);
@@ -395,15 +427,16 @@ uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* 
         if (image && image->fullPage && picture != 2) {
             return offset == pageStart ? image->after : offset;
         }
-        const bool cachedImage = imageDirectory_.length() && byteAt(offset) == '\f';
+        const bool cachedImage = (pdf_ || imageDirectory_.length()) && byteAt(offset) == '\f';
         if (image || cachedImage) {
             if (picture != 2) {
                 const int height = (bottom - top) * 3 / 5;
                 if (y + height > bottom) break;
                 if (hasImage) *hasImage = true;
                 if (draw) {
-                    const bool drawn = cachedImage ? drawImageFile(storage_, screen_, imageDirectory_ + String(offset),
-                        margin, y, maxWidth, height, picture, true) :
+                    const bool drawn = pdf_ ? pdf_->drawImage(screen_, pdfPage_, offset, margin, y, maxWidth, height, picture, false) :
+                        cachedImage ? drawImageFile(storage_, screen_, imageDirectory_ + String(offset),
+                            margin, y, maxWidth, height, picture, true) :
                         archive_.illustration(screen_, *image, margin, y, maxWidth, height, picture, true);
                     if (!drawn) screen_.centered(screen_.width() / 2, y + height / 2, "图片", 21);
                 }
@@ -420,7 +453,7 @@ uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* 
         bool hasRuby = false;
         const uint32_t lineStart = offset;
         while (offset < length_ && count < sizeof(cells) / sizeof(cells[0])) {
-            if (archive_.illustration(offset) || (imageDirectory_.length() && byteAt(offset) == '\f')) break;
+            if (archive_.illustration(offset) || ((pdf_ || imageDirectory_.length()) && byteAt(offset) == '\f')) break;
             if (const auto* note = archive_.ruby(offset)) {
                 const int width = max(rubyWidth(note->start, note->baseEnd, fontSize),
                                       rubyWidth(note->noteStart, note->noteEnd, noteSize));
@@ -473,20 +506,32 @@ uint32_t Reader::pageEnd(uint32_t offset, bool draw, int top, int bottom, bool* 
 bool Reader::fullPageImage() const {
     if (comic_) return true;
     if (current_ >= pages_.size() || settings_.get(Setting::Picture) == 2) return false;
+    if (pdf_) return pdfFullImage_;
     if (pages_[current_] == CoverPosition) return true;
     const auto* image = archive_.illustration(pages_[current_]);
     return image && image->fullPage;
+}
+
+uint32_t Reader::pageRefreshKey() const {
+    // One source PDF page can span multiple screens while retaining its printed page number.
+    if (pdf_ && current_ < pages_.size()) return pdfposition::pack(pdfPage_, pages_[current_]);
+    return pageNumber();
 }
 
 bool Reader::draw(int top, int bottom) {
     if (!ready()) return false;
     if (fullPageImage()) {
         const int mode = settings_.get(Setting::Picture);
-        const bool drawn = comic_ ? archive_.drawComicPage(screen_, current_, mode)
+        const bool drawn = pdf_ ? pdf_->drawImage(screen_, pdfPage_, 0, 0, 0, screen_.width(), screen_.height(), mode, true)
+            : comic_ ? archive_.drawComicPage(screen_, current_, mode)
             : archive_.drawFullPage(screen_, archive_.illustration(pages_[current_]), mode);
         if (!drawn)
             screen_.centered(screen_.width() / 2, screen_.height() / 2, "图片加载失败", 24);
         return true;
+    }
+    if (pdf_ && pdfFullImage_ && settings_.get(Setting::Picture) == 2) {
+        screen_.centered(screen_.width() / 2, (top + bottom) / 2, "[page " + String(pdfPage_ + 1) + "]", 21);
+        return false;
     }
     bool hasImage = false;
     if (ready()) pageEnd(pages_[current_], true, top, bottom, &hasImage);
@@ -524,7 +569,40 @@ bool Reader::extendBook(uint32_t target) {
     return true;
 }
 
+bool Reader::loadPdfPage(unsigned page) {
+    screen_.layout(settings_.get(Setting::Orientation), settings_.get(Setting::Invert));
+    screen_.useCustomFont(true);
+    if (pdf_->prepare(page, screen_, inlineImageWidth(), inlineImageHeight(), settings_.get(Setting::Picture))) {
+        File text = pdf_->text(page);
+        if (text && text.size()) {
+            source_.close();
+            source_ = std::move(text);
+            pdfPage_ = page;
+            length_ = source_.size();
+            cached_ = 0;
+            cacheStart_ = UINT32_MAX;
+            start_ = 0;
+            gbk_ = false;
+            pdfFullImage_ = length_ == 1 && byteAt(0) == '\f';
+            position_ = pdfposition::pack(page, 0);
+            current_ = 0;
+            resetPages();
+            return true;
+        }
+    }
+    openError_ = "无法准备 PDF 页面，请检查 SD 卡空间后重开";
+    if (ready()) cacheReadFailed_ = true;
+    return false;
+}
+
 void Reader::prepareMoreText() {
+    if (pdf_) {
+        if (reading_ && millis() - extendedAt_ >= 120) {
+            pdf_->prepareNext(pdfPage_, screen_, inlineImageWidth(), inlineImageHeight(), settings_.get(Setting::Picture));
+            extendedAt_ = millis();
+        }
+        return;
+    }
     if (ready() && archive_.extending() && millis() - extendedAt_ >= 120) {
         extendBook(length_ + 1);
         extendedAt_ = millis();
@@ -538,6 +616,7 @@ const std::vector<Chapter>& Reader::chapters() {
 
 void Reader::indexMore(unsigned budget) {
     if (complete_ || !ready() || pages_.empty()) return;
+    if (pdf_ && pdfFullImage_) { complete_ = true; return; }
     // Navigation can request more pages while the portrait menu is still on screen.
     screen_.layout(settings_.get(Setting::Orientation), settings_.get(Setting::Invert));
     screen_.useCustomFont(true);
@@ -571,7 +650,14 @@ void Reader::seekContent(uint32_t offset) {
 }
 
 void Reader::restorePosition(uint32_t offset) {
-    if (comic_) {
+    if (pdf_) {
+        const bool encoded = pdfposition::encoded(offset);
+        const unsigned page = encoded ? min(pdfposition::page(offset), pdf_->count() - 1) : 0;
+        if (page != pdfPage_ && !loadPdfPage(page)) return;
+        const uint32_t within = encoded ? min(pdfposition::offset(offset), length_ - 1) : 0;
+        seekContent(within);
+        position_ = pdfposition::pack(pdfPage_, within);
+    } else if (comic_) {
         current_ = min(archive_.pictureCount() - 1, static_cast<size_t>(offset));
         position_ = current_;
     } else if (offset == CoverPosition && pages_.front() == CoverPosition) {
@@ -587,6 +673,16 @@ void Reader::restorePosition(uint32_t offset) {
 
 // Open adjacent downloaded chapters at an actual page boundary, not at a magic byte offset.
 void Reader::goToTextEdge(bool last) {
+    if (pdf_) {
+        const unsigned page = last ? pdf_->count() - 1 : 0;
+        if (!loadPdfPage(page)) return;
+        if (last) while (!complete_) { indexMore(16); yield(); }
+        current_ = last ? pages_.size() - 1 : 0;
+        position_ = pdfposition::pack(pdfPage_, pages_[current_]);
+        jumpOrigin_ = UINT32_MAX;
+        progressDirty_ = true;
+        return;
+    }
     if (last) while (!complete_) { indexMore(16); yield(); }
     current_ = last ? pages_.size() - 1 : 0;
     position_ = pages_[current_];
@@ -596,6 +692,27 @@ void Reader::goToTextEdge(bool last) {
 
 bool Reader::move(int direction, bool wrap) {
     if (!ready()) return false;
+    if (pdf_) {
+        if (direction > 0 && current_ + 1 >= pages_.size()) indexMore(1);
+        if ((direction < 0 && current_ > 0) || (direction > 0 && current_ + 1 < pages_.size())) {
+            current_ += direction;
+        } else {
+            int next = int(pdfPage_) + direction;
+            if (next < 0 || next >= int(pdf_->count())) {
+                if (!wrap || pdf_->count() == 1) return false;
+                next = next < 0 ? pdf_->count() - 1 : 0;
+            }
+            if (!loadPdfPage(next)) return false;
+            if (direction < 0) {
+                while (!complete_) { indexMore(16); yield(); }
+                current_ = pages_.size() - 1;
+            }
+        }
+        position_ = pdfposition::pack(pdfPage_, pages_[current_]);
+        ++progress_.pages;
+        progressDirty_ = true;
+        return true;
+    }
     if (direction < 0 && current_ == 0) {
         if (!wrap) return false;
         while (!complete_) { indexMore(16); delay(1); }
@@ -620,13 +737,21 @@ bool Reader::jump(unsigned percent) {
     if (archive_.extending() && !extendBook(UINT32_MAX)) return false;
     const auto origin = position_;
     const uint32_t extent = comic_ ? archive_.pictureCount() - 1 : length_;
-    restorePosition(!percent && separateCover_ ? CoverPosition : uint64_t(extent) * percent / 100);
+    restorePosition(pdf_ ? pdfposition::pack((pdf_->count() - 1) * percent / 100, 0) :
+        !percent && separateCover_ ? CoverPosition : uint64_t(extent) * percent / 100);
     if (position_ != origin) jumpOrigin_ = origin;
     return true;
 }
 
 bool Reader::jumpPage(unsigned page) {
     if (!ready() || page == 0) return false;
+    if (pdf_) {
+        if (page > pdf_->count()) return false;
+        const uint32_t origin = position_;
+        restorePosition(pdfposition::pack(page - 1, 0));
+        if (position_ != origin) jumpOrigin_ = origin;
+        return !cacheReadFailed_;
+    }
     while (!complete_ && pageCount() < page) { indexMore(32); yield(); }
     if (pageCount() < page) return false;
     if (page - 1 != current_) {
@@ -643,14 +768,14 @@ bool Reader::jumpChapter(unsigned chapter) {
         jumpOrigin_ = position_;
         restorePosition(chapters_[chapter].position);
     }
-    return true;
+    return !cacheReadFailed_;
 }
 
 bool Reader::returnFromJump() {
     if (!canReturnFromJump()) return false;
     restorePosition(jumpOrigin_);
     jumpOrigin_ = UINT32_MAX;
-    return true;
+    return !cacheReadFailed_;
 }
 
 void Reader::reflow() {

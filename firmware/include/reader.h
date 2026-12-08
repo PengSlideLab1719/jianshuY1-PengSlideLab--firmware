@@ -6,6 +6,7 @@
 #include "settings.h"
 #include "archive.h"
 #include "reading_mode.h"
+#include "pdf_pages.h"
 
 struct ReadingProgress {
     String path;
@@ -47,11 +48,12 @@ public:
     String title() const;
     String meter() const;
     String chapter() const;
-    size_t pageNumber() const { return current_ + 1; }
+    size_t pageNumber() const { return pdf_ ? pdfPage_ + 1 : current_ + 1; }
+    uint32_t pageRefreshKey() const;
     bool fullPageImage() const;
     bool isComic() const { return comic_; }
-    size_t pageCount() const { return comic_ ? archive_.pictureCount() : pages_.size(); }
-    bool indexComplete() const { return complete_; }
+    size_t pageCount() const { return pdf_ ? pdf_->count() : (comic_ ? archive_.pictureCount() : pages_.size()); }
+    bool indexComplete() const { return pdf_ || complete_; }
     const std::vector<Chapter>& chapters();
     void prepareMoreText();
     bool cacheReadFailed() const { return cacheReadFailed_; }
@@ -74,6 +76,12 @@ private:
     fs::FS& storage_;
     BookArchive archive_;
     File source_;
+    std::unique_ptr<PdfPages> pdf_;
+    unsigned pdfPage_ = 0;
+    bool pdfFullImage_ = false;
+    bool loadPdfPage(unsigned page);
+    int inlineImageWidth() const;
+    int inlineImageHeight() const;
     String path_;
     String imageDirectory_;
     bool extendBook(uint32_t target);

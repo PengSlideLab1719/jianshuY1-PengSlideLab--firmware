@@ -32,10 +32,47 @@ bool extractCover(fs::FS& storage, const String& source, const char* destination
   return ok;
 }
 
+String pdfPageDirectory(const String& source) {
+  return cachePath(source) + ".pages";
+}
+
+bool removePdfPages(fs::FS& storage, const String& directory) {
+  if (!storage.exists(directory)) return true;
+  File folder = storage.open(directory);
+  if (!folder || !folder.isDirectory()) return false;
+  // Drop the stamp first so interrupted cleanup can never reuse old pages.
+  const String meta = directory + "/meta";
+  if (storage.exists(meta) && !storage.remove(meta)) return false;
+  for (File item = folder.openNextFile(); item; item = folder.openNextFile()) {
+    const String path = item.path();
+    item.close();
+    if (!storage.remove(path)) return false;
+    yield();
+  }
+  folder.close();
+  return storage.rmdir(directory);
+}
+
 void invalidate(fs::FS& storage, const String& source) {
   if (!accepts(source)) return;
   const String path = cachePath(source);
-  if (storage.exists(path.c_str())) storage.remove(path.c_str());
+  if (storage.exists(path)) storage.remove(path);
+  if (source.substring(source.lastIndexOf('.') + 1).equalsIgnoreCase("pdf")) removePdfPages(storage, pdfPageDirectory(source));
+}
+
+static bool matches(fs::FS& storage, const String& archive, const CacheStamp& stamp) {
+  auto cache = storage.open(archive);
+  CacheStamp saved{};
+  return cache && cache.size() >= sizeof(saved) && cache.seek(cache.size() - sizeof(saved)) &&
+      cache.read(reinterpret_cast<uint8_t*>(&saved), sizeof(saved)) == sizeof(saved) &&
+      saved.version == stamp.version && saved.size == stamp.size && saved.modified == stamp.modified;
+}
+
+bool findPrepared(fs::FS& storage, const String& source, String& archive) {
+  archive = cachePath(source);
+  if (!storage.exists(archive)) return false;
+  auto book = storage.open(source);
+  return book && matches(storage, archive, {CacheVersion, uint32_t(book.size()), uint32_t(book.getLastWrite())});
 }
 
 bool prepare(fs::FS& storage, const String& source, String& archive, String& error, void (*progress)(unsigned, unsigned)) {
@@ -44,13 +81,8 @@ bool prepare(fs::FS& storage, const String& source, String& archive, String& err
   const CacheStamp stamp{CacheVersion, uint32_t(book.size()), uint32_t(book.getLastWrite())};
   book.close();
   archive = cachePath(source);
-  auto cache = storage.open(archive.c_str());
-  CacheStamp saved{};
-  if (cache && cache.size() >= sizeof(saved) && cache.seek(cache.size() - sizeof(saved)) &&
-      cache.read(reinterpret_cast<uint8_t*>(&saved), sizeof(saved)) == sizeof(saved) &&
-      saved.version == stamp.version && saved.size == stamp.size && saved.modified == stamp.modified) return true;
-  cache.close();
-  invalidate(storage, source);
+  if (matches(storage, archive, stamp)) return true;
+  if (storage.exists(archive)) storage.remove(archive);
 
   std::string reason;
   const bool pdf = source.substring(source.lastIndexOf('.') + 1).equalsIgnoreCase("pdf");

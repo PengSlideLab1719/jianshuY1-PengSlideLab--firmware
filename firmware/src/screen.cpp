@@ -628,6 +628,7 @@ int GfxRenderer::getScreenWidth() const { return screen_.width(); }
 int GfxRenderer::getScreenHeight() const { return screen_.height(); }
 
 void GfxRenderer::writePixel(int x, int y, uint8_t level) const {
+    if (!paint_) return;
     constexpr uint8_t inks[] = {0, 2, 3, 1};
     if (monochrome_) {
         // CrossMux's BW mapping for its decoded two-bit pixels.

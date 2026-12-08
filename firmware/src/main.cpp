@@ -1836,13 +1836,13 @@ void render(bool fullRefresh = false) {
     static Page displayedPage = Page::Home;
     static unsigned displayedTab = 0;
     static unsigned displayedSelection = 0;
-    static size_t displayedBookPage = 0;
+    static uint32_t displayedReadingPageKey = 0;
     static bool displayedInverse = false;
     static bool displayedReadingPageHasImage = false;
     const bool reading = page == Page::Reader;
     const bool inverse = reading && settings.get(Setting::Invert);
-    const size_t bookPage = reading ? reader.pageNumber() : 0;
-    const bool turnedPage = reading && bookPage != displayedBookPage;
+    const uint32_t readingPageKey = reading ? reader.pageRefreshKey() : 0;
+    const bool turnedPage = reading && readingPageKey != displayedReadingPageKey;
     bool readingPageHasImage = false;
     const bool changedView = page != displayedPage ||
         (page == Page::Home && tab != displayedTab) ||
@@ -2281,7 +2281,7 @@ void render(bool fullRefresh = false) {
         displayedPage = page;
         displayedTab = tab;
         displayedSelection = selection;
-        displayedBookPage = bookPage;
+        displayedReadingPageKey = readingPageKey;
         displayedInverse = inverse;
         if (reading) displayedReadingPageHasImage = readingPageHasImage;
         if (reading) readerNeedsFullRefresh = false;
@@ -2408,6 +2408,7 @@ bool prepareBook(const String& book, uint32_t position) {
     if (position != UINT32_MAX) { reader.setOffset(position); reader.save(); }
     wereadSavedOffset = reader.textOffset();
     reader.indexMore(2);
+    lastInput = millis();
     return true;
 }
 
@@ -4654,7 +4655,6 @@ void loop() {
     epd.idle();
     if (page == Page::Reader && dialog == Dialog::None) {
         const bool hadTotal = reader.indexComplete();
-        reader.prepareMoreText();
         reader.indexMore(3);
         if (readingMode==ReadingMode::Fanqie && fqPages.tick(reader)) dirty = true;
         if (!hadTotal && reader.indexComplete() && readingMode == ReadingMode::Local) reader.save();
@@ -4683,5 +4683,8 @@ void loop() {
     if (idle && page != Page::Transfer && !firmwareCheckActive && !firmwareWaitingForWifi && !waitingForQr && !wereadJobActive && !fanqieJobActive && !fanqieCoverBusy &&
         !recorder.recording() && !phone.transferring() &&
         millis() - lastInput >= idle) lock();
+    // Check the idle timer and queued keys before starting another decode slice.
+    if (!locking && page == Page::Reader && dialog == Dialog::None && uxQueueMessagesWaiting(keys) == 0)
+        reader.prepareMoreText();
     delay(phone.transferring() ? 2 : 20);
 }

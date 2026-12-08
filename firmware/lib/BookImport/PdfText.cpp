@@ -36,6 +36,7 @@ Mat mul(const Mat& m, const Mat& n) {  // m x n
 // Paragraph assembler: turns positioned show-ops into <p> blocks.
 struct Assembler {
   std::string* out = nullptr;
+  bool plainText = false;
   bool any = false;
   bool open = false;
   float lastY = 0;
@@ -46,13 +47,13 @@ struct Assembler {
     if (utf8.empty()) return;
     if (size <= 0.01f) size = 12;
     if (!open) {
-      *out += "<p>";
+      if (!plainText) *out += "<p>";
       open = true;
     } else {
       const float dy = y - lastY;
       const float ref = lastSize;
       if (dy > 1.6f * ref || dy < -1.6f * ref) {
-        *out += "</p>\n<p>";
+        *out += plainText ? "\n" : "</p>\n<p>";
       } else if (dy < -0.4f * ref) {
         // next line: soft space, joining hyphenated words
         if (!out->empty() && out->back() == '-') {
@@ -66,7 +67,9 @@ struct Assembler {
         if (x > lastEndX + 0.3f * size) *out += ' ';
       }
     }
-    pdfXmlEscapeAppend(*out, utf8.data(), utf8.size());
+    if (plainText) {
+      for (const auto c : utf8) if (static_cast<uint8_t>(c) >= 0x20) *out += c;
+    } else pdfXmlEscapeAppend(*out, utf8.data(), utf8.size());
     any = true;
     lastY = y;
     lastSize = size;
@@ -74,7 +77,7 @@ struct Assembler {
   }
 
   void finish() {
-    if (open) *out += "</p>\n";
+    if (open) *out += plainText ? "\n" : "</p>\n";
     open = false;
   }
 };
@@ -339,7 +342,7 @@ bool Interp::run(const uint8_t* data, size_t len, const PdfObj* res, const Mat& 
 }  // namespace
 
 bool PdfText::extractPage(PdfDoc& doc, const PdfDoc::Page& page, PdfFontCache& fonts, std::string& out, bool* anyText,
-                          const ImageSink* images) {
+                          const ImageSink* images, bool plainText) {
   if (anyText) *anyText = false;
   fonts.trim();
 
@@ -378,6 +381,7 @@ bool PdfText::extractPage(PdfDoc& doc, const PdfDoc::Page& page, PdfFontCache& f
 
   Assembler asmb;
   asmb.out = &out;
+  asmb.plainText = plainText;
   Interp interp{doc, fonts, asmb, images};
   Mat identity;
   interp.run(content.data(), content.size(), res, identity, 0);

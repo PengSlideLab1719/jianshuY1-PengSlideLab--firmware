@@ -28,6 +28,6 @@ struct ImageSink {
 // visible character was produced. Returns false only on hard page failure
 // (missing/corrupt page object) — the caller degrades to an empty page.
 bool extractPage(PdfDoc& doc, const PdfDoc::Page& page, PdfFontCache& fonts, std::string& out, bool* anyText,
-                 const ImageSink* images = nullptr);
+                 const ImageSink* images = nullptr, bool plainText = false);
 
 }  // namespace PdfText

@@ -132,6 +132,15 @@ struct ImageEmitter {
 
 }  // namespace
 
+std::string PdfToEpub::title(PdfDoc& doc) {
+  PdfObj store;
+  if (const PdfObj* t = doc.resolve(doc.info().find("Title"), store); t && t->kind == PdfObj::Kind::String) {
+    auto decoded = pdfTextString(t->str);
+    if (hasReadableChar(decoded)) return decoded;
+  }
+  return {};
+}
+
 bool PdfToEpub::renderObject(fs::FS& storage, const char* path, const uint32_t (&location)[3], fs::File& output) {
   PdfDoc doc;
   if (!doc.open(storage, path, nullptr, false)) return false;
@@ -264,13 +273,9 @@ bool PdfToEpub::convert(fs::FS& storage, const std::string& pdfPath, const char*
   }
 
   // Title/author from /Info when readable, else the filename.
-  std::string title, author;
+  std::string title = PdfToEpub::title(doc), author;
   {
     PdfObj store;
-    if (const PdfObj* t = doc.resolve(doc.info().find("Title"), store); t && t->kind == PdfObj::Kind::String) {
-      const std::string decoded = pdfTextString(t->str);
-      if (hasReadableChar(decoded)) title = decoded;
-    }
     if (const PdfObj* a = doc.resolve(doc.info().find("Author"), store); a && a->kind == PdfObj::Kind::String) {
       const std::string decoded = pdfTextString(a->str);
       if (hasReadableChar(decoded)) author = decoded;
