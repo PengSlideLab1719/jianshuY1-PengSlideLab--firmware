@@ -62,6 +62,7 @@
     <form id="upload" hidden>
       <label id="source-label">选择书籍</label>
       <input id="source" type="file" required aria-labelledby="source-label">
+      <label id="epub-option" hidden><span><input id="epub-images" type="checkbox"> 优化 EPUB 插图</span></label>
       <button class="primary">发送</button>
     </form>
     <section id="managed-files" hidden>
@@ -175,12 +176,12 @@ async function perform(operation) {
   catch (error) { report(error.message, true); }
 }
 
-function upload(path, file, role) {
+function upload(path, file, role, prepared = false) {
   return new Promise((resolve, reject) => {
     const form = new FormData();
     form.append('file', file);
     const request = new XMLHttpRequest();
-    request.open('POST', '/api/' + endpoint('upload', role ? {path, role} : {path}));
+    request.open('POST', '/api/' + endpoint('upload', role ? {path, role} : prepared ? {path, prepared:1} : {path}));
     request.setRequestHeader('Authorization', 'Bearer ' + token);
     const started = performance.now();
     request.upload.onprogress = event => {
@@ -190,6 +191,7 @@ function upload(path, file, role) {
       progress.value = percent;
       report((app ? 'Wi-Fi · ' : '') + percent + '% · ' + rate.toFixed(1) + ' KB/s');
     };
+    if (prepared) request.upload.onload = () => report('正在保存阅读索引');
     request.onload = () => {
       if (request.status === 200) resolve();
       else {
@@ -564,6 +566,7 @@ async function chooseTask(next) {
   uploadForm.hidden = task !== 'books' && task !== 'font';
   select('#source-label').textContent = task === 'font' ? '选择 TTF 或 OTF 字体' : '选择 TXT、EPUB、CBZ、PDF 或 MOBI';
   source.accept = task === 'font' ? '.ttf,.otf,.y1font' : '.txt,.epub,.cbz,.pdf,.mobi';
+  select('#epub-option').hidden = task !== 'books';
   source.multiple = task === 'books';
   source.value = '';
   imageForm.hidden = !pictureTasks.includes(task);
@@ -645,7 +648,21 @@ uploadForm.addEventListener('submit', event => {
         const name = file.name.replace(/\.(ttf|otf)$/i, '.y1font');
         file = new File([data], name, {type: 'application/octet-stream'});
       }
-      await upload(directory + '/' + file.name, file);
+      let prepared = false;
+      if (!font && /\.epub$/i.test(file.name)) {
+        if (select('#epub-images').checked) {
+          if (!window.prepareEpubImages) await import('/epub-images.js');
+          file = (await window.prepareEpubImages(file, report)).file;
+        }
+        try {
+          if (!window.prepareEpubReaderCache) await import('/epub-images.js');
+          file = await window.prepareEpubReaderCache(file, report);
+          prepared = true;
+        } catch (error) {
+          console.warn('EPUB 预处理失败，继续传书', error);
+        }
+      }
+      await upload(directory + '/' + file.name, file, '', prepared);
     }
     source.value = '';
     await showManagedFiles(directory);

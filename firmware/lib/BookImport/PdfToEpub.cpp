@@ -61,8 +61,11 @@ struct ImageEmitter {
     uint32_t objNum;  // 0 = not an indirect object; never matched for reuse
     uint16_t idx;
     bool jpeg;
+    bool deferred = false;
+    const char* extension() const { return deferred ? "y1pdf" : (jpeg ? "jpg" : "png"); }
   };
 
+  PdfDoc::Page page;
   ZipWriter* zip = nullptr;
   std::string* chapter = nullptr;
   std::vector<Entry> entries;
@@ -89,8 +92,19 @@ struct ImageEmitter {
       return;
     }
     PdfImage::Decoded dec;
-    if (!PdfImage::decode(doc, img, res, dec)) return;  // decode() logged the reason
-
+    // For indirect raster images, record the drawing page and object instead of
+    // resampling every scan before the reader can show the first one.
+    if (!PdfImage::decode(doc, img, res, dec, objNum != 0)) return;
+    if (objNum && !dec.jpeg) {
+      uint16_t idx = entries.size();
+      char name[48];
+      snprintf(name, sizeof(name), "OEBPS/images/img%04u.y1pdf", unsigned(idx));
+      uint32_t location[] = {objNum, page.objNum, page.resourceOwner};
+      if (!zip->addFile(name, reinterpret_cast<const uint8_t*>(location), sizeof(location))) { writeFailed = true; return; }
+      entries.push_back({objNum, idx, false, true});
+      reference(entries.back());
+      return;
+    }
     const uint16_t idx = (uint16_t)entries.size();
     const bool jpeg = dec.jpeg;
     const size_t len = jpeg ? img.streamLen : dec.png.size();
@@ -110,13 +124,30 @@ struct ImageEmitter {
   void reference(const Entry& e) {
     char tag[112];
     snprintf(tag, sizeof(tag), "<p style=\"text-align:center\"><img src=\"images/img%04u.%s\" alt=\"\"/></p>\n",
-             (unsigned)e.idx, e.jpeg ? "jpg" : "png");
+             (unsigned)e.idx, e.extension());
     *chapter += tag;
     onPage++;
   }
 };
 
 }  // namespace
+
+bool PdfToEpub::renderObject(fs::FS& storage, const char* path, const uint32_t (&location)[3], fs::File& output) {
+  PdfDoc doc;
+  if (!doc.open(storage, path, nullptr, false)) return false;
+  struct Target { uint32_t object; fs::File& output; bool written; } target{location[0], output, false};
+  const PdfText::ImageSink sink{&target, [](void* ctx, PdfDoc& doc, const PdfObj& img, uint32_t num, const PdfObj* resources) {
+    auto& target = *static_cast<Target*>(ctx);
+    if (target.written || num != target.object) return;
+    PdfImage::Decoded decoded;
+    if (PdfImage::decode(doc, img, resources, decoded) && !decoded.png.empty())
+      target.written = target.output.write(decoded.png.data(), decoded.png.size()) == decoded.png.size();
+  }};
+  PdfFontCache fonts;
+  std::string text;
+  PdfText::extractPage(doc, {location[1], location[2]}, fonts, text, nullptr, &sink);
+  return target.written;
+}
 
 bool PdfToEpub::extractCover(fs::FS& storage, const char* path, fs::File& output) {
   PdfDoc doc;
@@ -137,7 +168,7 @@ bool PdfToEpub::extractCover(fs::FS& storage, const char* path, fs::File& output
   return cover.written;
 }
 
-bool PdfToEpub::convert(fs::FS& storage, const std::string& pdfPath, const char* epubPath, std::string& error) {
+bool PdfToEpub::convert(fs::FS& storage, const std::string& pdfPath, const char* epubPath, std::string& error, void (*progress)(unsigned, unsigned)) {
   auto setError = [&](const std::string& e) {
     error = e;
     LOG_ERR("PDF", "%s", e.c_str());
@@ -184,6 +215,8 @@ bool PdfToEpub::convert(fs::FS& storage, const std::string& pdfPath, const char*
   imgs.entries.reserve(32);
   PdfImage::resetSkipLog();
   const PdfText::ImageSink sink{&imgs, &ImageEmitter::trampoline};
+  uint32_t lastProgress = millis();
+  if (progress) progress(0, pageCount);
   for (uint32_t ch = 0; ch < chapterCount && !writeFailed; ch++) {
     chapterBuf.clear();
     chapterBuf +=
@@ -195,7 +228,12 @@ bool PdfToEpub::convert(fs::FS& storage, const std::string& pdfPath, const char*
       const size_t pageStart = chapterBuf.size();
       bool pageAny = false;
       imgs.onPage = 0;
+      imgs.page = doc.pages()[pg];
       PdfText::extractPage(doc, doc.pages()[pg], fonts, chapterBuf, &pageAny, &sink);
+      if (progress && (pg + 1 == pageCount || millis() - lastProgress >= 5000)) {
+        progress(pg + 1, pageCount);
+        lastProgress = millis();
+      }
       if (imgs.writeFailed) { writeFailed = true; break; }
       if (pg == 0) firstPageHasImage = imgs.onPage > 0;
       if (!pageAny && imgs.onPage == 1) {
@@ -275,7 +313,7 @@ bool PdfToEpub::convert(fs::FS& storage, const std::string& pdfPath, const char*
   for (const auto& e : imgs.entries) {
     char line[160];
     snprintf(line, sizeof(line), "<item id=\"img%04u\" href=\"images/img%04u.%s\" media-type=\"image/%s\"/>\n",
-             (unsigned)e.idx, (unsigned)e.idx, e.jpeg ? "jpg" : "png", e.jpeg ? "jpeg" : "png");
+             (unsigned)e.idx, (unsigned)e.idx, e.extension(), e.deferred ? "x-y1-pdf" : (e.jpeg ? "jpeg" : "png"));
     opf += line;
   }
   opf += "</manifest>\n<spine toc=\"ncx\">\n";

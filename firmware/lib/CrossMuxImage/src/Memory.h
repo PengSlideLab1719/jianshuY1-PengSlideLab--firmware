@@ -90,6 +90,32 @@ inline bool psramHasHeadroom(const size_t totalBytes, const size_t contiguousByt
 #endif
 }
 
+template <typename T>
+struct DecoderDeleter {
+  void operator()(T* decoder) const {
+    decoder->~T();
+    std::free(decoder);
+  }
+};
+
+template <typename T>
+using DecoderPtr = std::unique_ptr<T, DecoderDeleter<T>>;
+
+// Decoder objects contain their inflate/LZW/MCU buffers. Prefer external RAM
+// for that contiguous allocation, retaining internal memory for SD and display I/O.
+template <typename T>
+DecoderPtr<T> makeDecoder() {
+  ByteBuffer storage;
+  if (psramHasHeadroom(sizeof(T), sizeof(T), 0)) {
+    storage = makePsramByteBufferUninitializedNoThrow(sizeof(T));
+  }
+  if (!storage && heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= sizeof(T) + 16 * 1024) {
+    storage = makeInternalByteBufferNoThrow(sizeof(T));
+  }
+  if (!storage) return {};
+  return DecoderPtr<T>(::new (static_cast<void*>(storage.release())) T());
+}
+
 }  // namespace memory
 
 #undef CROSSPOINT_MEMORY_HAS_HEAP_CAPS

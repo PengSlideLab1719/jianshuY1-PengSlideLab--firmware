@@ -120,21 +120,7 @@ int32_t pngSeekWithHandle(PNGFILE* pFile, int32_t pos) {
   return f->seek(pos);
 }
 
-// The PNG decoder (PNGdec) is ~42 KB due to internal zlib decompression buffers.
-// We heap-allocate it on demand rather than using a static instance, so this memory
-// is only consumed while actually decoding/querying PNG images. This is critical on
-// the ESP32-C3 where total RAM is ~320 KB.
 constexpr size_t PNG_DECODER_SIZE = sizeof(PNG);
-constexpr size_t MIN_FREE_HEAP_FOR_PNG = PNG_DECODER_SIZE + 16 * 1024;
-
-bool hasHeapForPngDecoder(const char* operation) {
-  const size_t freeHeap = ESP.getFreeHeap();
-  const size_t maxAlloc = ESP.getMaxAllocHeap();
-  if (freeHeap >= MIN_FREE_HEAP_FOR_PNG && maxAlloc >= PNG_DECODER_SIZE) return true;
-  LOG_ERR("PNG", "Not enough heap for PNG %s (free=%u need=%u, maxAlloc=%u need=%u)", operation, freeHeap,
-          MIN_FREE_HEAP_FOR_PNG, maxAlloc, PNG_DECODER_SIZE);
-  return false;
-}
 
 // PNGdec keeps TWO scanlines in its internal ucPixels buffer (current + previous)
 // and each scanline includes a leading filter byte.
@@ -482,9 +468,7 @@ int pngDrawCallback(PNGDRAW* pDraw) {
 }  // namespace
 
 bool PngToFramebufferConverter::getDimensionsStatic(const std::string& imagePath, ImageDimensions& out) {
-  if (!hasHeapForPngDecoder("dimensions")) return false;
-
-  std::unique_ptr<PNG> png(new (std::nothrow) PNG());
+  auto png = memory::makeDecoder<PNG>();
   if (!png) {
     LOG_ERR("PNG", "Failed to allocate PNG decoder for dimensions");
     return false;
@@ -517,15 +501,14 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   }
 
   uint8_t* decoderScratch = cacheOnly ? buildscratch::claim(PNG_DECODER_SIZE) : nullptr;
-  if (!decoderScratch && !hasHeapForPngDecoder("decode")) return false;
 
-  std::unique_ptr<PNG> heapPng;
+  memory::DecoderPtr<PNG> heapPng;
   PNG* png = nullptr;
   if (decoderScratch) {
     LOG_DBG("PNG", "Using framebuffer scratch for cache-only decode");
     png = ::new (static_cast<void*>(decoderScratch)) PNG();
   } else {
-    heapPng = makeUniqueNoThrow<PNG>();
+    heapPng = memory::makeDecoder<PNG>();
     png = heapPng.get();
   }
   if (!png) {
@@ -566,6 +549,7 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
                    pngDrawCallback);
   }
   if (rc != PNG_SUCCESS) {
+    if (rc == PNG_UNSUPPORTED_FEATURE && config.error) *config.error = ImageRenderError::UnsupportedEncoding;
     LOG_ERR("PNG", "Failed to open PNG: %d", rc);
     return false;
   }
@@ -614,6 +598,7 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
 
   const int requiredInternal = requiredPngInternalBufferBytes(ctx.srcWidth, pixelType, bitsPerSample);
   if (requiredInternal > PNG_MAX_BUFFERED_PIXELS) {
+    if (config.error) *config.error = ImageRenderError::UnsupportedEncoding;
     LOG_ERR(
         "PNG",
         "PNG row buffer too small: need %d bytes for width=%d type=%d bpp=%d, configured PNG_MAX_BUFFERED_PIXELS=%d",
@@ -623,6 +608,7 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   }
 
   if (!isSupportedBitDepth(pixelType, bitsPerSample)) {
+    if (config.error) *config.error = ImageRenderError::UnsupportedEncoding;
     warnUnsupportedFeature(
         "bit depth (" + std::to_string(bitsPerSample) + "bpp) for pixel type " + std::to_string(pixelType), imagePath);
     return false;
@@ -634,6 +620,7 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   constexpr size_t MAX_GRAY_LINE_BUFFER_BYTES = PNG_MAX_BUFFERED_PIXELS / 2;
   const size_t grayBufSize = static_cast<size_t>(ctx.srcWidth);
   if (grayBufSize > MAX_GRAY_LINE_BUFFER_BYTES) {
+    if (config.error) *config.error = ImageRenderError::UnsupportedEncoding;
     LOG_ERR("PNG", "Expanded gray row too wide: need %u bytes for width=%d, max=%u", static_cast<unsigned>(grayBufSize),
             ctx.srcWidth, static_cast<unsigned>(MAX_GRAY_LINE_BUFFER_BYTES));
     return false;

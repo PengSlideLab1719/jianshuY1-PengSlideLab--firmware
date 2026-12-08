@@ -85,7 +85,7 @@ size_t PdfDoc::readUpTo(uint32_t ofs, void* buf, size_t len) {
 // ---------------------------------------------------------------------------
 // Open
 
-bool PdfDoc::open(fs::FS& storage, const std::string& path, std::string* userErrorOut) {
+bool PdfDoc::open(fs::FS& storage, const std::string& path, std::string* userErrorOut, bool walkPages) {
   auto fail = [&](const char* msg) {
     if (userErrorOut) *userErrorOut = msg;
     LOG_ERR("PDF", "%s", msg);
@@ -120,6 +120,7 @@ bool PdfDoc::open(fs::FS& storage, const std::string& path, std::string* userErr
   if (encrypted) return fail("PDF is encrypted");
   if (rootNum == 0) return fail("damaged PDF (no catalog)");
 
+  if (!walkPages) return true;  // Image lookup only needs the cross-reference index.
   PdfObj catalog;
   if (!loadObject(rootNum, catalog) || !catalog.isDict()) return fail("damaged PDF (no catalog)");
   const PdfObj* pagesRef = catalog.find("Pages");
@@ -424,7 +425,7 @@ const PdfObj* PdfDoc::resolve(const PdfObj* o, PdfObj& storage, int depth) {
 
 bool PdfDoc::loadObjectAt(uint32_t ofs, uint32_t expectNum, PdfObj& out, int depth) {
   if (ofs >= fsize) return false;
-  for (size_t wsize = 8192; wsize <= MAX_OBJ_WINDOW; wsize *= 8) {
+  for (size_t wsize = 1024; wsize <= MAX_OBJ_WINDOW; wsize = wsize == 1024 ? 8192 : wsize * 8) {
     size_t want = wsize;
     const bool lastPossible = (uint64_t)ofs + want >= fsize;
     if (lastPossible) want = fsize - ofs;

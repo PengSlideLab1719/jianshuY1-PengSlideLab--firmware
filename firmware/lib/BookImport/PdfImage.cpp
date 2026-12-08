@@ -257,7 +257,7 @@ uint8_t sample(const uint8_t* row, unsigned i, unsigned bits) {
 
 void resetSkipLog() { memset(skipLogged, 0, sizeof(skipLogged)); }
 
-bool decode(PdfDoc& doc, const PdfObj& img, const PdfObj* res, Decoded& out) {
+bool decode(PdfDoc& doc, const PdfObj& img, const PdfObj* res, Decoded& out, bool describeOnly) {
   out.jpeg = false;
   out.png.clear();
   out.width = out.height = 0;
@@ -370,6 +370,7 @@ bool decode(PdfDoc& doc, const PdfObj& img, const PdfObj* res, Decoded& out) {
   const auto* decode = doc.resolve(img.find("Decode"), decodeStore);
   const bool invert = lay.space != CS::Indexed && decode && decode->kind == Kind::Array && decode->arr.size() >= 2 &&
                       decode->arr[0].num > decode->arr[1].num;
+  if (describeOnly) { out.width = w; out.height = h; return true; }
   // Fit the panel without upscaling. Average the source pixels covered by each
   // output pixel so that thin text strokes on a high-resolution scan survive.
   uint32_t dw = std::min<uint32_t>(568, w), dh = std::min<uint32_t>(758, h);

@@ -20,7 +20,7 @@ class Reader {
 public:
     Reader(Screen& screen, Settings& settings, fs::FS& storage)
         : screen_(screen), settings_(settings), storage_(storage), archive_(storage) {}
-    bool open(String path);
+    bool open(String path, void (*progress)(unsigned, unsigned) = nullptr);
     const String& openError() const { return openError_; }
     bool setOffset(uint32_t offset);
     void alignSyncedParagraphEnd();
@@ -52,7 +52,9 @@ public:
     bool isComic() const { return comic_; }
     size_t pageCount() const { return comic_ ? archive_.pictureCount() : pages_.size(); }
     bool indexComplete() const { return complete_; }
-    const std::vector<Chapter>& chapters() const { return chapters_; }
+    const std::vector<Chapter>& chapters();
+    void prepareMoreText();
+    bool cacheReadFailed() const { return cacheReadFailed_; }
     unsigned percent() const;
     bool ready() const { return bool(source_) || comic_; }
 
@@ -74,6 +76,13 @@ private:
     File source_;
     String path_;
     String imageDirectory_;
+    bool extendBook(uint32_t target);
+    uint32_t extendedAt_ = 0;
+    void loadPageCache();
+    void savePageCache();
+    String pageCacheBase_, pageLayout_, pageCachePath_;
+    uint32_t pagesSaved_ = 0, savedPageLength_ = 0, pageSourceTime_ = 0;
+    bool savedComplete_ = false;
     String openError_;
     String bookTitle_;
     std::vector<ReadingProgress> history_;
@@ -95,6 +104,7 @@ private:
     uint32_t cacheStart_ = UINT32_MAX;
     size_t cached_ = 0;
     uint8_t cache_[4096]{};
+    bool cacheReadFailed_ = false;
     bool complete_ = false;
     bool comic_ = false;
     bool separateCover_ = false;

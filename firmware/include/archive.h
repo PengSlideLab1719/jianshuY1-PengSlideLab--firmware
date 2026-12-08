@@ -3,6 +3,8 @@
 #include <Arduino.h>
 #include <FS.h>
 #include <vector>
+#include <memory>
+struct EpubExtractState;
 #include <miniz.h>
 #include "screen.h"
 
@@ -42,6 +44,11 @@ public:
     void close();
     bool extractEpub(const String& destination, std::vector<Chapter>& chapters, const String& progressMap = "",
                      EpubProgressChapters* progressChapters = nullptr);
+    void importUploadedEpubCache(const String& path);
+    bool openLocalEpub(const String& base, std::vector<Chapter>& chapters, String& textPath, uint32_t offset);
+    bool checkpointLocalText(const String& base, std::vector<Chapter>& chapters, uint32_t length);
+    bool extending() const { return bool(pending_); }
+    bool extendLocalText(const String& base, std::vector<Chapter>& chapters, uint32_t target);
     bool readMetadata();
     bool hasSeparateCover() const;
     bool drawFullPage(Screen& screen, const Illustration* image, int mode);
@@ -60,6 +67,14 @@ public:
                       bool cache);
 
 private:
+    std::shared_ptr<EpubExtractState> pending_;
+    bool extractUntil(EpubExtractState& state, const String& destination, std::vector<Chapter>& chapters,
+                      uint32_t target, const String& progressMap, EpubProgressChapters* progressChapters);
+    bool beginLocalText(const String& base, std::vector<Chapter>& chapters, uint32_t offset);
+    bool resumeLocalText(const String& base, std::vector<Chapter>& chapters, uint32_t length);
+    bool transferLocalIndex(File& file, bool writing, uint32_t length, std::vector<Chapter>& chapters, bool partial = false);
+    bool importPrecomputedLocalEpub(const String& base, std::vector<Chapter>& chapters);
+    void storeLocalIndex(const String& base, std::vector<Chapter>& chapters);
     BookArchive(const BookArchive&) = delete;
     BookArchive& operator=(const BookArchive&) = delete;
     struct Image { String name; unsigned index; };

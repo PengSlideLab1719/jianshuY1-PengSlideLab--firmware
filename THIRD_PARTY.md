@@ -11,3 +11,8 @@
 - `firmware/assets/unifont.bin` 从同目录的 GNU Unifont 16.0.04 HEX 文件生成。授权见 `Unifont-LICENSE.txt`，生成脚本为 `make-font.py`。
 - `firmware/assets/noto_sc.otf` 是 Noto Sans CJK SC 的字形子集。授权见 `NotoSansCJK-LICENSE.txt`，生成脚本为 `subset-noto.py`。输入为 Noto Sans CJK Regular 的 TTC 字体集。
 - `firmware/assets/gbk.bin` 是用 Python 的 GBK 编解码器生成的映射表，脚本为 `make-gbk.py`。
+
+- libwebp 1.6.0 (Google), BSD-3-Clause. Decoder sources, COPYING and PATENTS in `firmware/lib/Y1WebP`.
+- NanoSVG (Mikko Mononen), zlib license. Headers and license in `firmware/lib/CrossMuxImage/src/nanosvg`.
+- JSZip (including pako), MIT license. Offline EPUB image conversion. See `web/epub/JSZip-LICENSE.txt`.
+- libspng 0.7.4 (Randy), BSD-2-Clause. Scanline PNG decoding. License in `firmware/lib/Y1Spng/LICENSE`.

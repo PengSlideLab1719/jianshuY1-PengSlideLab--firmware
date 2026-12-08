@@ -1,4 +1,5 @@
 #include "reader.h"
+#include "book_cache.h"
 #include <BookImport.h>
 #include "weread.h"
 #include "y1_board.h"
@@ -88,17 +89,20 @@ void Reader::setMode(ReadingMode mode) {
     progress_ = {};
 }
 
-bool Reader::open(String path) {
+bool Reader::open(String path, void (*progress)(unsigned, unsigned)) {
     openError_.clear();
     const auto& recent = history();
     if (!historyLoaded_) return false;
     close();
+    const auto previous = std::find_if(recent.begin(), recent.end(), [&](const ReadingProgress& entry) {
+        return entry.path == path;
+    });
     const bool wereadSpace = mode_ == ReadingMode::WeRead;
     String lower = path;
     lower.toLowerCase();
     const bool imported = BookImport::accepts(lower);
     String importedPath;
-    if (imported && !BookImport::prepare(storage_, path, importedPath, openError_)) {
+    if (imported && !BookImport::prepare(storage_, path, importedPath, openError_, progress)) {
         close();
         return false;
     }
@@ -106,10 +110,17 @@ bool Reader::open(String path) {
         const String archivePath = imported ? importedPath : WeReadClient::archivePath(storage_, path);
         if (!archive_.open(archivePath, imported ? path : archivePath)) { close(); return false; }
         if (!lower.endsWith(".cbz")) {
-            const String bookTextPath = wereadSpace ? WeReadClient::prepareEpubText(storage_, path) : String(LocalBookTextPath);
+            String bookTextPath = wereadSpace ? WeReadClient::prepareEpubText(storage_, path) : String(LocalBookTextPath);
             const String progressMapPath = wereadSpace ? WeReadClient::cacheFile(storage_, path, "progress.map") : String();
             EpubProgressChapters progressChapters;
-            if (!archive_.extractEpub(bookTextPath, chapters_, progressMapPath, wereadSpace ? &progressChapters : nullptr)) {
+            bool opened;
+            if (mode_ == ReadingMode::Local && lower.endsWith(".epub")) {
+                pageCacheBase_ = bookcache::base(path);
+                opened = archive_.openLocalEpub(pageCacheBase_, chapters_, bookTextPath, previous == recent.end() ? 0 : previous->offset);
+            } else {
+                opened = archive_.extractEpub(bookTextPath, chapters_, progressMapPath, wereadSpace ? &progressChapters : nullptr);
+            }
+            if (!opened) {
                 close();
                 return false;
             }
@@ -151,9 +162,6 @@ bool Reader::open(String path) {
     path_ = path;
     const char* recentKey = modeRecentKey(mode_);
     if (settings_.storage().getString(recentKey, "") != path) settings_.storage().putString(recentKey, path);
-    const auto previous = std::find_if(recent.begin(), recent.end(), [&](const ReadingProgress& entry) {
-        return entry.path == path;
-    });
     progress_ = previous == recent.end() ? ReadingProgress{} : *previous;
     progress_.path = path;
     jumpOrigin_ = progress_.jumpOrigin;
@@ -179,7 +187,9 @@ bool Reader::open(String path) {
             }
         }
     }
+    if (mode_ == ReadingMode::Local && lower.endsWith(".txt")) pageCacheBase_ = bookcache::base(path);
     resetPages();
+    if (!pageCacheBase_.isEmpty()) loadPageCache();
     restorePosition(separateCover_ && previous == recent.end() ? CoverPosition : progress_.offset);
     return true;
 }
@@ -206,6 +216,10 @@ void Reader::close() {
     setReading(false);
     if (ready() && path_.length()) save();
     source_.close();
+    cacheReadFailed_ = false;
+    pageCacheBase_.clear();
+    pageCachePath_.clear();
+    pageLayout_.clear();
     archive_.close();
     imageDirectory_.clear();
     bookTitle_.clear();
@@ -222,6 +236,7 @@ void Reader::close() {
 
 void Reader::save() {
     if (!historyLoaded_ || path_.isEmpty() || !ready() || (!comic_ && pages_.empty())) return;
+    savePageCache();
     accountTime(millis());
     checkpointAt_ = millis();
     const unsigned currentPercent = percent();
@@ -256,7 +271,10 @@ void Reader::setReading(bool active) {
     if (active == reading_) return;
     const auto now = millis();
     if (active) readingSince_ = checkpointAt_ = now;
-    else accountTime(now);
+    else {
+        accountTime(now);
+        savePageCache();
+    }
     reading_ = active;
 }
 
@@ -274,12 +292,14 @@ String Reader::title() const {
 
 unsigned Reader::percent() const {
     if (comic_) return static_cast<unsigned>((current_ + 1) * 100 / archive_.pictureCount());
+    if (archive_.extending()) return progress_.percent;
     if (position_ == CoverPosition || !length_ || pages_.empty()) return 0;
     if (complete_ && current_ + 1 == pages_.size()) return 100;
     return static_cast<unsigned>((uint64_t(position_) * 100) / length_);
 }
 
 String Reader::meter() const {
+    if (archive_.extending()) return String(current_ + 1) + " / 计算中";
     return String(percent()) + "%   " + String(current_ + 1) + " / " +
         (complete_ ? String(pageCount()) : String("计算中"));
 }
@@ -297,6 +317,7 @@ int Reader::byteAt(uint32_t offset) {
     if (offset >= length_) return -1;
     if (offset < cacheStart_ || offset - cacheStart_ >= cached_) {
         cacheStart_ = offset;
+        cached_ = 0;
         if (!source_.seek(offset)) return -1;
         const int count = source_.read(cache_, sizeof(cache_));
         cached_ = count > 0 ? count : 0;
@@ -458,6 +479,7 @@ bool Reader::fullPageImage() const {
 }
 
 bool Reader::draw(int top, int bottom) {
+    if (!ready()) return false;
     if (fullPageImage()) {
         const int mode = settings_.get(Setting::Picture);
         const bool drawn = comic_ ? archive_.drawComicPage(screen_, current_, mode)
@@ -484,9 +506,48 @@ bool Reader::beginTextMeasurement(File file) {
     return true;
 }
 
+bool Reader::extendBook(uint32_t target) {
+    if (!archive_.extending()) return true;
+    // FAT readers may retain the size at open. Reopen after the writer closes.
+    source_.close();
+    bool ok = archive_.extendLocalText(pageCacheBase_, chapters_, target);
+    if (ok) source_ = storage_.open(pageCacheBase_ + ".text");
+    if (!source_) {
+        openError_ = "无法继续读取，请检查 SD 卡空间后重开";
+        cacheReadFailed_ = true;
+        complete_ = true; // Stop pagination loops; the failed session must not be saved.
+        return false;
+    }
+    length_ = source_.size();
+    cached_ = 0;
+    pageSourceTime_ = source_.getLastWrite();
+    return true;
+}
+
+void Reader::prepareMoreText() {
+    if (ready() && archive_.extending() && millis() - extendedAt_ >= 120) {
+        extendBook(length_ + 1);
+        extendedAt_ = millis();
+    }
+}
+
+const std::vector<Chapter>& Reader::chapters() {
+    if (archive_.extending()) extendBook(UINT32_MAX);
+    return chapters_;
+}
+
 void Reader::indexMore(unsigned budget) {
+    if (complete_ || !ready() || pages_.empty()) return;
+    // Navigation can request more pages while the portrait menu is still on screen.
+    screen_.layout(settings_.get(Setting::Orientation), settings_.get(Setting::Invert));
+    screen_.useCustomFont(true);
     while (!complete_ && budget--) {
+        if (archive_.extending() && length_ - pages_.back() < 4096 && !extendBook(length_ + 4096)) return;
         const uint32_t end = pageEnd(pages_.back(), false, bodyTop(), bodyBottom());
+        if (end >= length_ && archive_.extending()) {
+            if (!extendBook(length_ + 4096)) return;
+            continue; // Reflow the last partial page with the next chapter present.
+        }
         if (end >= length_ || end <= pages_.back()) complete_ = true;
         else pages_.push_back(end);
     }
@@ -518,6 +579,7 @@ void Reader::restorePosition(uint32_t offset) {
         position_ = offset;
     } else {
         if (offset == CoverPosition) offset = start_;
+        if (archive_.extending() && offset >= length_) extendBook(std::min(offset, UINT32_MAX - 4096) + 4096);
         position_ = constrain(offset, start_, max(start_, length_ - 1));
         seekContent(position_);
     }
@@ -555,6 +617,7 @@ bool Reader::move(int direction, bool wrap) {
 
 bool Reader::jump(unsigned percent) {
     if (!ready() || percent > 100) return false;
+    if (archive_.extending() && !extendBook(UINT32_MAX)) return false;
     const auto origin = position_;
     const uint32_t extent = comic_ ? archive_.pictureCount() - 1 : length_;
     restorePosition(!percent && separateCover_ ? CoverPosition : uint64_t(extent) * percent / 100);
@@ -574,6 +637,7 @@ bool Reader::jumpPage(unsigned page) {
 }
 
 bool Reader::jumpChapter(unsigned chapter) {
+    if (archive_.extending() && !extendBook(UINT32_MAX)) return false;
     if (chapter >= chapters_.size()) return false;
     if (chapters_[chapter].position != position_) {
         jumpOrigin_ = position_;
@@ -591,6 +655,92 @@ bool Reader::returnFromJump() {
 
 void Reader::reflow() {
     if (!ready() || comic_) return;
+    savePageCache();
     resetPages();
+    if (!pageCacheBase_.isEmpty()) loadPageCache();
     restorePosition(position_);
+}
+
+void Reader::loadPageCache() {
+    // Capture the active layout now. The home/menu screen can have a different rotation when saving.
+    String font = screen_.hasFont() ? settings_.storage().getString("fontPath", "") : String();
+    File fontFile = font.length() && screen_.hasFont() ? storage_.open(font) : File();
+    pageLayout_ = String(screen_.width()) + '/' + String(bodyBottom()) + '/' + String(fontFile ? fontFile.size() : 0) + '/' +
+                  String(fontFile ? uint32_t(fontFile.getLastWrite()) : 0) + '/' + font + '/';
+    for (auto setting : {Setting::Size, Setting::Line, Setting::Paragraph, Setting::Margin, Setting::Indent, Setting::Picture})
+        pageLayout_ += char('0' + settings_.get(setting));
+    pagesSaved_ = 0;
+    savedComplete_ = false;
+    pageSourceTime_ = source_.getLastWrite();
+    pageCachePath_.clear();
+    fontFile.close();
+    const String legacy = pageCacheBase_ + ".pages";
+    String emptySlot, replacement;
+    time_t oldest = 0;
+    for (unsigned slot = 0; slot <= bookcache::PageSlots; ++slot) {
+        const bool isLegacy = slot == bookcache::PageSlots;
+        const String path = isLegacy ? legacy : bookcache::pageSlot(pageCacheBase_, slot);
+        if (!storage_.exists(path)) {
+            if (!isLegacy && emptySlot.isEmpty()) emptySlot = path;
+            continue;
+        }
+        File file = storage_.open(path);
+        if (!file) continue;
+        bookcache::Stream io{file, false};
+        uint32_t head[5]{};
+        io.bytes(head, sizeof(head));
+        String layout;
+        io.text(layout);
+        const uint32_t count = head[3];
+        if (!isLegacy) {
+            // Prefer replacing the obsolete index for this layout, then an empty slot,
+            // then the slot whose pagination was saved longest ago.
+            const auto modified = file.getLastWrite();
+            if (layout == pageLayout_) pageCachePath_ = path;
+            else if (replacement.isEmpty() || modified < oldest) {
+                replacement = path;
+                oldest = modified;
+            }
+        }
+        if (!io.ok || head[0] != 0x59315002 || head[1] != length_ || head[2] != pageSourceTime_ ||
+            layout != pageLayout_ || !count || count > length_ || uint64_t(file.size() - file.position()) != uint64_t(count) * 4) continue;
+        pages_.resize(count);
+        io.bytes(pages_.data(), size_t(count) * sizeof(uint32_t));
+        if (!io.ok || pages_.front() != start_ || pages_.back() >= length_ || !std::is_sorted(pages_.begin(), pages_.end())) {
+            resetPages();
+            continue;
+        }
+        savedPageLength_ = length_;
+        pagesSaved_ = isLegacy ? 0 : count;
+        savedComplete_ = complete_ = head[4] != 0;
+        Serial.printf("Y1 page cache hit: %u pages\n", unsigned(count));
+        break;
+    }
+    if (pageCachePath_.isEmpty()) pageCachePath_ = emptySlot.isEmpty() ? replacement : emptySlot;
+}
+
+void Reader::savePageCache() {
+    if (pageCachePath_.isEmpty() || pages_.empty() || !source_) return;
+    if (archive_.extending() && !archive_.checkpointLocalText(pageCacheBase_, chapters_, length_)) return;
+    if (pages_.size() == pagesSaved_ && complete_ == savedComplete_ && savedPageLength_ == length_) return;
+    const String& path = pageCachePath_;
+    const String pending = path + ".part";
+    File file = storage_.open(pending, FILE_WRITE);
+    if (!file) return;
+    bookcache::Stream io{file, true};
+    uint32_t head[] = {0x59315002, length_, pageSourceTime_, uint32_t(pages_.size()), complete_ ? 1u : 0u};
+    io.bytes(head, sizeof(head));
+    io.text(pageLayout_);
+    io.bytes(pages_.data(), pages_.size() * sizeof(uint32_t));
+    file.close();
+    if (io.ok) {
+        bookcache::remove(storage_, path);
+        if (storage_.rename(pending, path)) {
+            savedPageLength_ = length_;
+            pagesSaved_ = pages_.size();
+            savedComplete_ = complete_;
+            return;
+        }
+    }
+    bookcache::remove(storage_, pending);
 }

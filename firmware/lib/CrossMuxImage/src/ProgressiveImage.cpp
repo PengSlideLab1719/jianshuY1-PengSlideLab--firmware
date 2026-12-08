@@ -6,7 +6,10 @@
 #include <memory>
 #include <new>
 #include <lowzag.h>
+#include <spng.h>
 
+#define STBI_ONLY_PNG
+#define STBI_ONLY_GIF
 #define STBI_ONLY_JPEG
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
@@ -95,6 +98,54 @@ lowzag_err_t decodeReduced(Input& input, const ImageDimensions& source, int scal
 int samplePosition(int dst, int srcSize, int dstSize) {
     return std::clamp(int((int64_t(2 * dst + 1) * srcSize * 128) / dstSize) - 128, 0, (srcSize - 1) * 256);
 }
+
+bool drawGrayPlane(const GrayPlane& plane, GfxRenderer& renderer, const RenderConfig& config, Input& input) {
+    const int w = config.maxWidth, h = config.maxHeight;
+    const int width = plane.width, height = plane.height;
+    const bool enlarge = width < w || height < h;
+    std::unique_ptr<int[]> columns(new (std::nothrow) int[w + 1]);
+    if (!columns) return false;
+    for (int x = 0; x <= w; ++x)
+        columns[x] = enlarge ? samplePosition(x, width, w) : (x * width + w / 2) / w;
+    PixelCache cache{};
+    bool caching = !config.cachePath.empty() && cache.begin(config.cachePath, w, h, config.x, config.y, 1);
+    DirectCacheWriter writer{};
+    if (caching) writer.init(cache.buffer, cache.bytesPerRow, cache.bandRows, config.x);
+    for (int y = 0; y < h; ++y) {
+        ImageToFramebufferDecoder::yieldDuringDecode(input.lastYield);
+        if (caching && y == cache.bandStart + cache.bandRows) caching = cache.advanceTo(y);
+        if (caching) writer.beginRow(config.y + y, config.y + cache.bandStart);
+        const int top = (y * height + h / 2) / h;
+        const int bottom = ((y + 1) * height + h / 2) / h;
+        const int sy = enlarge ? samplePosition(y, height, h) : 0;
+        for (int x = 0; x < w; ++x) {
+            uint8_t luminance;
+            if (enlarge) {
+                const int sx = columns[x], x0 = sx >> 8, x1 = std::min(x0 + 1, width - 1);
+                const auto* first = plane.pixels.get() + (sy >> 8) * width;
+                const auto* next = plane.pixels.get() + std::min((sy >> 8) + 1, height - 1) * width;
+                const int fx = sx & 255, fy = sy & 255;
+                const int a = first[x0] * (256 - fx) + first[x1] * fx;
+                const int b = next[x0] * (256 - fx) + next[x1] * fx;
+                luminance = (a * (256 - fy) + b * fy + 32768) >> 16;
+            } else {
+                uint64_t total = 0;
+                for (int row = top; row < bottom; ++row) {
+                    const auto* pixels = plane.pixels.get() + row * width;
+                    for (int col = columns[x]; col < columns[x + 1]; ++col) total += pixels[col];
+                }
+                const unsigned count = (columns[x + 1] - columns[x]) * (bottom - top);
+                luminance = (total + count / 2) / count;
+            }
+            const uint8_t level = applyBayerDither4Level(luminance, x, y);
+            renderer.writePixel(config.x + x, config.y + y, level);
+            if (caching) writer.writePixel(config.x + x, level);
+        }
+    }
+    if (caching) cache.finalize();
+    return true;
+}
+
 }
 
 bool drawProgressiveImage(File& file, const ImageDimensions& source, GfxRenderer& renderer,
@@ -124,48 +175,81 @@ bool drawProgressiveImage(File& file, const ImageDimensions& source, GfxRenderer
     }
     if (scale > 8) return false;
     Serial.printf("Y1 progressive JPEG 1/%d: %dx%d -> %dx%d\n", scale, source.width, source.height, w, h);
-    const int width = plane.width, height = plane.height;
-    const bool enlarge = width < w || height < h;
-    if (enlarge) config.cachePath.clear();
-    std::unique_ptr<int[]> columns(new (std::nothrow) int[w + 1]);
-    if (!columns) return false;
-    for (int x = 0; x <= w; ++x)
-        columns[x] = enlarge ? samplePosition(x, width, w) : (x * width + w / 2) / w;
-    PixelCache cache{};
-    bool caching = !config.cachePath.empty() && cache.begin(config.cachePath, w, h, config.x, config.y, 1);
-    DirectCacheWriter writer{};
-    if (caching) writer.init(cache.buffer, cache.bytesPerRow, cache.bandRows, config.x);
-    for (int y = 0; y < h; ++y) {
-        ImageToFramebufferDecoder::yieldDuringDecode(input.lastYield);
-        if (caching && y == cache.bandStart + cache.bandRows) caching = cache.advanceTo(y);
-        if (caching) writer.beginRow(config.y + y, config.y + cache.bandStart);
-        const int top = (y * height + h / 2) / h;
-        const int bottom = ((y + 1) * height + h / 2) / h;
-        const int sy = enlarge ? samplePosition(y, height, h) : 0;
-        for (int x = 0; x < w; ++x) {
-            uint8_t luminance;
-            if (enlarge) {
-                const int sx = columns[x], x0 = sx >> 8, x1 = std::min(x0 + 1, width - 1);
-                const auto* first = plane.pixels.get() + (sy >> 8) * width;
-                const auto* next = plane.pixels.get() + std::min((sy >> 8) + 1, height - 1) * width;
-                const int fx = sx & 255, fy = sy & 255;
-                const int a = first[x0] * (256 - fx) + first[x1] * fx;
-                const int b = next[x0] * (256 - fx) + next[x1] * fx;
-                luminance = (a * (256 - fy) + b * fy + 32768) >> 16;
-            } else {
-                uint32_t total = 0;
-                for (int row = top; row < bottom; ++row) {
-                    const auto* pixels = plane.pixels.get() + row * width;
-                    for (int col = columns[x]; col < columns[x + 1]; ++col) total += pixels[col];
-                }
-                const unsigned count = (columns[x + 1] - columns[x]) * (bottom - top);
-                luminance = (total + count / 2) / count;
+    if (plane.width < w || plane.height < h) config.cachePath.clear();
+    return drawGrayPlane(plane, renderer, config, input);
+}
+
+// Keep one input scanline and only the screen-sized grayscale samples. For
+// Adam7, each pass supplies a different subset of the final sample positions.
+bool drawScanlinePng(File& file, const ImageDimensions& source, GfxRenderer& renderer,
+                     const RenderConfig& config) {
+    if (!file.seek(0)) return false;
+    spng_alloc alloc = {
+        [](size_t n) -> void* { return STBI_MALLOC(n); },
+        [](void* p, size_t n) -> void* { return STBI_REALLOC(p, n); },
+        [](size_t n, size_t s) -> void* { return heap_caps_calloc(n, s, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }, free};
+    std::unique_ptr<spng_ctx, decltype(&spng_ctx_free)> ctx(spng_ctx_new2(&alloc, 0), spng_ctx_free);
+    if (!ctx) return false;
+    auto read = [](spng_ctx*, void* context, void* dest, size_t n) -> int {
+        return static_cast<File*>(context)->read(static_cast<uint8_t*>(dest), n) == n ? 0 : SPNG_IO_EOF;
+    };
+    spng_ihdr header{};
+    if (spng_set_png_stream(ctx.get(), read, &file) || spng_get_ihdr(ctx.get(), &header) ||
+        header.width != unsigned(source.width) || header.height != unsigned(source.height) ||
+        spng_decode_image(ctx.get(), nullptr, 0, SPNG_FMT_RGBA8, SPNG_DECODE_PROGRESSIVE | SPNG_DECODE_TRNS)) return false;
+
+    Input input{file, static_cast<uint32_t>(millis())};
+    GrayPlane plane;
+    plane.width = std::min<int>(source.width, config.maxWidth);
+    plane.height = std::min<int>(source.height, config.maxHeight);
+    plane.pixels.reset(static_cast<uint8_t*>(STBI_MALLOC(size_t(plane.width) * plane.height)));
+    GrayPixels row(static_cast<uint8_t*>(STBI_MALLOC(size_t(source.width) * 4)), free);
+    if (!plane.pixels || !row) return false;
+    constexpr int startX[] = {0,4,0,2,0,1,0}, stepX[] = {8,8,4,4,2,2,1};
+    auto center = [](int dst, int srcSize, int dstSize) { return (2 * dst + 1) * srcSize / (2 * dstSize); };
+    int status;
+    do {
+        spng_row_info info{};
+        if (spng_get_row_info(ctx.get(), &info)) return false;
+        status = spng_decode_scanline(ctx.get(), row.get(), size_t(source.width) * 4);
+        if (status && status != SPNG_EOI) return false;
+        const int y = ((2 * info.row_num + 1) * plane.height) / (2 * source.height);
+        if (center(y, source.height, plane.height) == int(info.row_num)) {
+            auto* dst = plane.pixels.get() + y * plane.width;
+            const int first = header.interlace_method ? startX[info.pass] : 0;
+            const int step = header.interlace_method ? stepX[info.pass] : 1;
+            for (int x = 0; x < plane.width; ++x) {
+                const int sx = center(x, source.width, plane.width) - first;
+                if (sx < 0 || sx % step) continue;
+                const auto* p = row.get() + (sx / step) * 4;
+                const unsigned gray = (77 * p[0] + 150 * p[1] + 29 * p[2] + 128) >> 8;
+                dst[x] = (gray * p[3] + 255 * (255 - p[3]) + 127) / 255;
             }
-            const uint8_t level = applyBayerDither4Level(luminance, x, y);
-            renderer.writePixel(config.x + x, config.y + y, level);
-            if (caching) writer.writePixel(config.x + x, level);
         }
+        ImageToFramebufferDecoder::yieldDuringDecode(input.lastYield);
+    } while (!status);
+    ctx.reset();
+    return drawGrayPlane(plane, renderer, config, input);
+}
+
+bool drawBufferedIllustration(File& file, const ImageDimensions& source, GfxRenderer& renderer,
+                              const RenderConfig& config) {
+    // Streaming decoders handle ordinary illustrations. This path handles Adam7,
+    // 16-bit/long PNG rows and interlaced GIFs when external RAM can hold them.
+    const size_t pixels = size_t(source.width) * source.height;
+    if (pixels > HalMemory::getPsramHeap().largestBlockBytes / 2 || !file.seek(0)) return false;
+    Input input{file, static_cast<uint32_t>(millis())};
+    GrayPlane plane;
+    int channels;
+    GrayPixels grayAlpha(stbi_load_from_callbacks(&callbacks, &input, &plane.width, &plane.height, &channels, 2), free);
+    if (!grayAlpha || plane.width != source.width || plane.height != source.height) return false;
+    // Composite on paper white before scaling; compact the two channels in place.
+    auto* data = grayAlpha.get();
+    for (size_t i = 0; i < pixels; ++i) {
+        const unsigned gray = data[2 * i], alpha = data[2 * i + 1];
+        data[i] = (gray * alpha + 255 * (255 - alpha) + 127) / 255;
+        if ((i & 16383) == 0) ImageToFramebufferDecoder::yieldDuringDecode(input.lastYield);
     }
-    if (caching) cache.finalize();
-    return true;
+    plane.pixels = std::move(grayAlpha);
+    return drawGrayPlane(plane, renderer, config, input);
 }

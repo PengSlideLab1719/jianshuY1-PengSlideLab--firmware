@@ -75,12 +75,12 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
 
     pw.beginRow(outY);
 
-    const bool caching = ctx.caching;
     DirectCacheWriter cw;
-    if (caching) {
+    if (ctx.caching) {
       if (!ctx.cache.advanceTo(dstY)) {
-        ctx.success = false;
-        return;
+        ctx.cache.abort();
+        ctx.caching = false;
+        if (ctx.config->output == DecodeOutput::CacheOnly) { ctx.success = false; return; }
       } else {
         cw.init(ctx.cache.buffer, ctx.cache.bytesPerRow, ctx.cache.bandRows, ctx.cache.originX);
         cw.beginRow(outY, ctx.config->y + ctx.cache.bandStart);
@@ -104,7 +104,7 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
           if (ditheredGray > 3) ditheredGray = 3;
         }
         pw.writePixel(outX, ditheredGray);
-        if (caching) cw.writePixel(outX, ditheredGray);
+        if (ctx.caching) cw.writePixel(outX, ditheredGray);
       }
 
       error += ctx.srcWidth;
@@ -223,9 +223,6 @@ bool readGifInfoFromPath(const std::string& imagePath, GifBasicInfo& info) {
   return GifCommon::readBasicInfo(file, info);
 }
 
-constexpr size_t GIF_DECODER_APPROX_SIZE = sizeof(AnimatedGIF);
-constexpr size_t MIN_FREE_HEAP_FOR_GIF = GIF_DECODER_APPROX_SIZE + 16 * 1024;
-
 }  // namespace
 
 bool GifToFramebufferConverter::getDimensionsStatic(const std::string& imagePath, ImageDimensions& out) {
@@ -247,10 +244,12 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
     return false;
   }
   if (info.interlaced) {
+    if (config.error) *config.error = ImageRenderError::UnsupportedEncoding;
     warnUnsupportedFeature("interlaced GIF", imagePath);
     return false;
   }
   if (info.canvasWidth > MAX_WIDTH) {
+    if (config.error) *config.error = ImageRenderError::UnsupportedEncoding;
     LOG_ERR("GIF",
             "GIF canvas too wide for AnimatedGIF: canvas=%ux%u MAX_WIDTH=%d "
             "renderTarget=%dx%d file=%s",
@@ -260,13 +259,7 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   ImageDimensions sourceDimensions;
   if (!validateAndStoreDimensions(info.canvasWidth, info.canvasHeight, sourceDimensions, "GIF")) return false;
 
-  const size_t freeHeap = HalMemory::getInternalHeap().freeBytes;
-  if (freeHeap < MIN_FREE_HEAP_FOR_GIF) {
-    LOG_ERR("GIF", "Not enough heap for GIF decoder (%u free, need %u)", freeHeap, MIN_FREE_HEAP_FOR_GIF);
-    return false;
-  }
-
-  auto gif = makeUniqueNoThrow<AnimatedGIF>();
+  auto gif = memory::makeDecoder<AnimatedGIF>();
   if (!gif) {
     LOG_ERR("GIF", "OOM: AnimatedGIF decoder");
     return false;
@@ -332,7 +325,8 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   if (ctx.caching) {
     if (!ctx.cache.begin(config.cachePath, ctx.dstWidth, ctx.dstHeight, config.x, config.y, 1)) {
       LOG_ERR("GIF", "Failed to start cache stream");
-      return false;
+      ctx.caching = false;
+      if (config.output == DecodeOutput::CacheOnly) return false;
     }
   }
 
@@ -358,7 +352,7 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
 
   if (ctx.caching && !ctx.cache.finalize()) {
     LOG_ERR("GIF", "Failed to finalize pixel cache: %s", config.cachePath.c_str());
-    return false;
+    return config.output != DecodeOutput::CacheOnly;
   }
 
   return true;

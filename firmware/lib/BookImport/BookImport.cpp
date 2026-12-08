@@ -17,7 +17,7 @@ String cachePath(const String& source) {
 // Store source size, FAT modification time and format version in the standard ZIP
 // comment. Copying a book onto the card normally updates the first two fields.
 struct CacheStamp { uint32_t version, size, modified; };
-constexpr uint32_t CacheVersion = 0x59314902;
+constexpr uint32_t CacheVersion = 0x59314904;
 constexpr const char* WorkingFile = "/.y1-open-import.epub";
 }
 
@@ -38,7 +38,7 @@ void invalidate(fs::FS& storage, const String& source) {
   if (storage.exists(path.c_str())) storage.remove(path.c_str());
 }
 
-bool prepare(fs::FS& storage, const String& source, String& archive, String& error) {
+bool prepare(fs::FS& storage, const String& source, String& archive, String& error, void (*progress)(unsigned, unsigned)) {
   auto book = storage.open(source.c_str());
   if (!book) { error = "无法读取原书"; return false; }
   const CacheStamp stamp{CacheVersion, uint32_t(book.size()), uint32_t(book.getLastWrite())};
@@ -54,7 +54,7 @@ bool prepare(fs::FS& storage, const String& source, String& archive, String& err
 
   std::string reason;
   const bool pdf = source.substring(source.lastIndexOf('.') + 1).equalsIgnoreCase("pdf");
-  const bool ok = pdf ? PdfToEpub::convert(storage, source.c_str(), WorkingFile, reason)
+  const bool ok = pdf ? PdfToEpub::convert(storage, source.c_str(), WorkingFile, reason, progress)
                       : MobiToEpub::convert(storage, source.c_str(), WorkingFile, reason);
   if (ok) {
     auto stage = storage.open(WorkingFile, "r+");

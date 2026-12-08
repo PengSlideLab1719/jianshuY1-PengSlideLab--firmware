@@ -1,6 +1,7 @@
 #include "CrossMuxImage.h"
 
 #include "GfxRenderer.h"
+#include "ExtraIllustration.h"
 #include "ProgressiveImage.h"
 #include "ImageDecoderFactory.h"
 #include "ImageDimsProbe.h"
@@ -59,17 +60,19 @@ bool drawCrossMuxImageCache(fs::FS& storage, Screen& screen, const String& path,
 }
 
 bool drawCrossMuxImage(fs::FS& storage, Screen& screen, const String& path, int x, int y, int w, int h,
-                       int mode, const String& cachePath, bool enlarge) {
+                       int mode, const String& cachePath, bool enlarge, const char* entryName) {
     if (mode == 2 || path.isEmpty()) return false;
     File file = storage.open(path);
     if (!file) return false;
     const auto probe = probeImage(file);
     const auto extension = ImageDimsProbe::extensionForFormat(probe.detectedFormat());
-    auto* decoder = ImageDecoderFactory::getDecoder(extension ? std::string(extension) : path.c_str());
-    if (!decoder) return false;
-    Storage.fs = &storage;
     ImageDimensions dimensions{};
-    if (!probe.getDimensions(dimensions) && !decoder->getDimensions(path.c_str(), dimensions)) return false;
+    ExtraIllustration extra;
+    const bool isExtra = !extension && extra.open(file, entryName ? entryName : path.c_str(), dimensions);
+    auto* decoder = isExtra ? nullptr : ImageDecoderFactory::getDecoder(extension ? std::string(extension) : path.c_str());
+    Storage.fs = &storage;
+    if (!isExtra && (!decoder || (!probe.getDimensions(dimensions) &&
+        !decoder->getDimensions(path.c_str(), dimensions)))) return false;
 
     RenderConfig config{};
     const int width = enlarge ? w : std::min(w, int(dimensions.width));
@@ -84,21 +87,32 @@ bool drawCrossMuxImage(fs::FS& storage, Screen& screen, const String& path, int 
     if (!temporary.isEmpty() && storage.exists(temporary)) storage.remove(temporary);
     config.cachePath = temporary.c_str();
     GfxRenderer renderer(screen, mode == 1);
-    bool drawn = false;
+    bool drawn = isExtra && extra.draw(file, renderer, config);
     if (probe.isProgressiveJpeg()) {
         drawn = drawProgressiveImage(file, dimensions, renderer, config);
         // A temporary PSRAM shortage must not permanently cache the DC preview.
         if (!drawn) config.cachePath.clear();
     }
     file.close();
-    if (!drawn) drawn = decoder->decodeToFramebuffer(path.c_str(), renderer, config);
+    if (!drawn && decoder) {
+        ImageRenderError error = ImageRenderError::None;
+        config.error = &error;
+        drawn = decoder->decodeToFramebuffer(path.c_str(), renderer, config);
+        if (!drawn && error == ImageRenderError::UnsupportedEncoding) {
+            File original = storage.open(path);
+            if (original && probe.detectedFormat() == ImageDimsProbe::Format::Png)
+                drawn = drawScanlinePng(original, dimensions, renderer, config);
+            else if (original)
+                drawn = drawBufferedIllustration(original, dimensions, renderer, config);
+        }
+    }
     if (!temporary.isEmpty() && storage.exists(temporary)) {
         if (drawn && !config.cachePath.empty()) {
             if (storage.exists(cachePath)) storage.remove(cachePath);
             if (!storage.rename(temporary, cachePath)) storage.remove(temporary);
         } else storage.remove(temporary);
     }
-    if (drawn) Serial.printf("Y1 CrossMux %s image rendered %dx%d\n", decoder->getFormatName(),
+    if (drawn) Serial.printf("Y1 CrossMux %s image rendered %dx%d\n", isExtra ? extra.name() : decoder->getFormatName(),
                              config.maxWidth, config.maxHeight);
     return drawn;
 }

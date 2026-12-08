@@ -1,6 +1,7 @@
 #include <BookImport.h>
 #include "transfer.h"
 #include "archive.h"
+#include "book_cache.h"
 #include "wallpaper.h"
 
 #include <esp_system.h>
@@ -109,6 +110,9 @@ void Transfer::routes() {
     server_.collectHeaders(headers, 2);
     server_.on("/", HTTP_GET, [this] {
         server_.send_P(200, "text/html; charset=utf-8", reinterpret_cast<const char*>(WebPage), sizeof(WebPage));
+    });
+    server_.on("/epub-images.js", HTTP_GET, [this] {
+        server_.send_P(200, "text/javascript", reinterpret_cast<const char*>(EpubImages), sizeof(EpubImages));
     });
     server_.on("/font/font-bake.mjs", HTTP_GET, [this] {
         server_.send_P(200, "text/javascript", reinterpret_cast<const char*>(FontBake), sizeof(FontBake));
@@ -271,9 +275,14 @@ void Transfer::uploadDone() {
         return;
     }
     BookImport::invalidate(storage_, path);
+    const bool localBook = lower.startsWith("/books/");
     if (previous) {
         storage_.remove(UploadPrevious);
-        if (BookImport::accepts(path)) removeLocalImageCaches(storage_, path);
+        if (localBook) removeLocalImageCaches(storage_, path);
+    } else if (localBook) bookcache::invalidate(storage_, path);
+    if (localBook && lower.endsWith(".epub") && server_.arg("prepared") == "1") {
+        BookArchive archive(storage_);
+        archive.importUploadedEpubCache(path);
     }
     json(200, "{}");
 }
@@ -288,7 +297,11 @@ void Transfer::modify() {
         const String to = server_.arg("to");
         if (!dataPath(to)) { error(400, "目标路径无效"); return; }
         ok = !storage_.exists(to) && storage_.rename(path, to);
-        if (ok) { BookImport::invalidate(storage_, path); BookImport::invalidate(storage_, to); }
+        if (ok) {
+            BookImport::invalidate(storage_, path); BookImport::invalidate(storage_, to);
+            if (path.startsWith("/Books/")) removeLocalImageCaches(storage_, path);
+            if (to.startsWith("/Books/")) removeLocalImageCaches(storage_, to);
+        }
     } else {
         File file = storage_.open(path);
         const bool directory = file && file.isDirectory();

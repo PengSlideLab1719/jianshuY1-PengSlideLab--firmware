@@ -29,7 +29,7 @@ struct Decoded {
 // Decodes one image XObject. `res` is the resource dict the XObject was invoked
 // from — named /ColorSpace entries resolve through it; may be null.
 // False = skip this image (already logged); the caller continues the page.
-bool decode(PdfDoc& doc, const PdfObj& img, const PdfObj* res, Decoded& out);
+bool decode(PdfDoc& doc, const PdfObj& img, const PdfObj* res, Decoded& out, bool describeOnly = false);
 
 // Re-arms the once-per-format skip logging. Called at the start of a conversion
 // so the second book of a session still reports why its images were dropped.

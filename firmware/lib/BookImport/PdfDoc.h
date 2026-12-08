@@ -75,7 +75,7 @@ class PdfDoc {
 
   // Opens + indexes the document. On failure fills userErrorOut with a
   // user-showable message and returns false.
-  bool open(fs::FS& storage, const std::string& path, std::string* userErrorOut);
+  bool open(fs::FS& storage, const std::string& path, std::string* userErrorOut, bool walkPages = true);
 
   // Load object N. False = unusable object (caller degrades gracefully).
   bool loadObject(uint32_t num, PdfObj& out, int depth = 0);

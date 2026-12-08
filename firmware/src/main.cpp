@@ -6,6 +6,7 @@
 #include <esp_sleep.h>
 #include <esp_system.h>
 #include <qrcode.h>
+#include "firmware_update.h"
 #include "miniz_tinfl.h"
 #include <atomic>
 #include <vector>
@@ -125,6 +126,11 @@ std::vector<const SettingSpec*> options;
 String location;
 String currentImage;
 String message;
+bool firmwareWaitingForWifi = false, firmwareCheckActive = false;
+std::atomic<bool> firmwareCheckDone{false};
+String firmwareCheckResult, firmwareUpdateUrl;
+int firmwareQrSize = 0;
+bool firmwareQrModules[57 * 57];
 ReadingMode readingMode = ReadingMode::Local;
 Page readingModesReturn = Page::Home;
 unsigned readingModesReturnFocus = 0;
@@ -1145,6 +1151,17 @@ void drawAbout() {
     constexpr int left = 38;
     constexpr int width = 492;
     screen.label(left, 126, String("固件版本  ") + Y1_FIRMWARE_VERSION, 23, width, 0, true);
+    if (!firmwareWaitingForWifi && !firmwareCheckActive && firmwareQrSize) {
+        screen.label(left, 178, firmwareCheckResult, 24, width, 0, true);
+        screen.label(left, 228, "用手机扫码打开下载页面", 21, width);
+        const int module = 280 / firmwareQrSize;
+        const int x = (screen.width() - firmwareQrSize * module) / 2;
+        for (int y = 0; y < firmwareQrSize; ++y)
+            for (int col = 0; col < firmwareQrSize; ++col)
+                if (firmwareQrModules[y * firmwareQrSize + col]) screen.box(x + col * module, 290 + y * module, module, module, 3);
+        hints("返回", "重新检查", "", "");
+        return;
+    }
     screen.label(left, 163, "作者  Jinpeng Tang", 22, width);
     screen.label(left, 200, "许可证  GNU Affero General Public License", 19, width);
     screen.label(left, 230, "AGPL-3.0", 19, width);
@@ -1163,7 +1180,10 @@ void drawAbout() {
     screen.label(left, 594, "https://www.gnu.org/licenses/agpl-3.0.html", 16, width);
     screen.label(left, 632, "github.com/" Y1_SOURCE_OWNER "/", 19, width);
     screen.label(left, 657, Y1_SOURCE_REPOSITORY, 19, width);
-    hints("返回", "", "", "");
+    const String status = firmwareWaitingForWifi ? String("正在连接 Wi-Fi…") :
+        firmwareCheckActive ? String("正在检查固件更新…") : firmwareCheckResult;
+    if (status.length()) screen.label(left, 688, status, 19, width);
+    hints("返回", "检查固件更新", "", "");
 }
 
 void drawFeedback() {
@@ -2375,7 +2395,11 @@ bool prepareBook(const String& book, uint32_t position) {
     if (BookImport::accepts(book)) showBusyPopup("正在解析书籍", Y1Epd::Refresh::Full);
     screen.layout(settings.get(Setting::Orientation), settings.get(Setting::Invert));
     screen.useCustomFont(true);
-    if (!reader.open(book)) {
+    if (!reader.open(book, [](unsigned done, unsigned total) {
+        if (!panelOk) return;
+        drawBusyPopup("正在解析 PDF", String(done) + " / " + String(total) + " 页");
+        screen.refresh(Y1Epd::Refresh::Frame);
+    })) {
         message = reader.openError().length() ? reader.openError() : String("无法打开书籍");
         dirty = true;
         return false;
@@ -2813,6 +2837,59 @@ void chooseGroup(const char* group, Page returnPage) {
     enter(Page::Settings);
 }
 
+void fetchFirmwareManifest() {
+    firmwareCheckActive = true;
+    firmwareCheckDone.store(false);
+    if (xTaskCreatePinnedToCore([](void*) {
+            readFirmwareManifest(firmwareCheckResult, firmwareUpdateUrl);
+            firmwareCheckDone.store(true);
+            vTaskDelete(nullptr);
+        }, "fw-check", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
+        firmwareCheckActive = false;
+        firmwareCheckResult = "无法启动更新检查";
+    }
+}
+
+void startFirmwareUpdateCheck() {
+    if (firmwareCheckActive || firmwareWaitingForWifi) return;
+    firmwareQrSize = 0;
+    firmwareCheckResult.clear();
+    firmwareUpdateUrl.clear();
+    if (wifiStation.connected()) fetchFirmwareManifest();
+    else if (wifiStation.connectKnown()) firmwareWaitingForWifi = true;
+    else firmwareCheckResult = "请先通过手机配网";
+    dirty = true;
+}
+
+void captureFirmwareQr(esp_qrcode_handle_t qr) {
+    const int size = esp_qrcode_get_size(qr);
+    if (size <= 0 || size > 57) return;
+    firmwareQrSize = size;
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x)
+            firmwareQrModules[y * size + x] = esp_qrcode_get_module(qr, x, y);
+}
+
+void serviceFirmwareCheck() {
+    if (firmwareWaitingForWifi && !wifiStation.connecting()) {
+        firmwareWaitingForWifi = false;
+        if (wifiStation.connected()) fetchFirmwareManifest();
+        else firmwareCheckResult = "Wi-Fi 连接失败";
+        if (page == Page::About) dirty = true;
+    }
+    if (!firmwareCheckDone.exchange(false)) return;
+    firmwareCheckActive = false;
+    if (firmwareUpdateUrl.length()) {
+        esp_qrcode_config_t config = ESP_QRCODE_CONFIG_DEFAULT();
+        config.display_func = captureFirmwareQr;
+        config.max_qrcode_version = 10;
+        config.qrcode_ecc_level = ESP_QRCODE_ECC_LOW;
+        esp_qrcode_generate(&config, firmwareUpdateUrl.c_str());
+    }
+    Serial.printf("Y1 firmware check: %s\n", firmwareCheckResult.c_str());
+    if (page == Page::About) dirty = true;
+}
+
 void openWallpapers(unsigned focus = 0) {
     entries.clear();
     if (cardOk) collectWallpaperImages(SD, "/", entries);
@@ -2988,7 +3065,10 @@ void previous() {
     switch (page) {
         case Page::Home: break;
         case Page::ReadingModes: enter(readingModesReturn, readingModesReturnFocus); break;
-        case Page::About: enter(Page::Home, settingsGroupCount - 2); break;
+        case Page::About:
+            if (firmwareQrSize) { firmwareQrSize = 0; dirty = true; }
+            else enter(Page::Home, settingsGroupCount - 2);
+            break;
         case Page::Feedback: enter(Page::Home, settingsGroupCount - 1); break;
         case Page::Transfer: stopTransfer(); enter(Page::Home, 2); break;
         case Page::Wifi:
@@ -3178,6 +3258,8 @@ void confirm() {
                 } else if (selection == 1) openShelf(Page::Covers);
                 else if (selection == 2) {
                     if (transfer.start()) {
+                        // The transfer page may replace or rename the open book.
+                        reader.close();
                         library.clearCovers();
                         countdown = 180;
                         enter(Page::Transfer);
@@ -3195,6 +3277,7 @@ void confirm() {
             else if (strcmp(settingsGroups[selection], "反馈与支持") == 0) enter(Page::Feedback);
             else chooseGroup(settingsGroups[selection], Page::Home);
             break;
+        case Page::About: startFirmwareUpdateCheck(); break;
         case Page::ReadingModes:
             if (settings.set(settingsSpec[unsigned(Setting::HomeSpace)], selection)) {
                 tab = 0;
@@ -4298,6 +4381,7 @@ void loop() {
         dirty = true;
         if (page == Page::Wifi) message.clear();
     }
+    serviceFirmwareCheck();
     serviceFanqie();
     serviceFanqieCovers();
     if (wereadJobActive && wereadJobDone.exchange(false)) {
@@ -4544,7 +4628,7 @@ void loop() {
         bootSdAttemptAt = millis();
     }
     serviceWeReadBackground();
-    if (transfer.active() || page == Page::Wifi || isWeReadOnlineShelf(page) ||
+    if (transfer.active() || firmwareCheckActive || firmwareWaitingForWifi || page == Page::Wifi || isWeReadOnlineShelf(page) ||
         ((page == Page::FanqieShelf || page == Page::FanqieCatalog || page == Page::FanqieDownload ||
           page == Page::FanqieRange || page == Page::FanqieProgress) && wifiStation.connected()) ||
         (page == Page::WeReadCache && wereadLocalFromOnlineMenu) ||
@@ -4570,8 +4654,10 @@ void loop() {
     epd.idle();
     if (page == Page::Reader && dialog == Dialog::None) {
         const bool hadTotal = reader.indexComplete();
+        reader.prepareMoreText();
         reader.indexMore(3);
         if (readingMode==ReadingMode::Fanqie && fqPages.tick(reader)) dirty = true;
+        if (!hadTotal && reader.indexComplete() && readingMode == ReadingMode::Local) reader.save();
         if (hadTotal != reader.indexComplete() && settings.get(Setting::Progress)) dirty = true;
         reader.checkpoint();
     }
@@ -4584,10 +4670,17 @@ void loop() {
         screen.layout(0); screen.useCustomFont(settings.get(Setting::FontScope));
         if (finished && message == "计算中") { message.clear(); dirty = true; }
     }
+    if (reader.cacheReadFailed()) {
+        String reason = reader.openError();
+        reader.close();
+        enter(Page::Home, 0);
+        message = reason;
+        dirty = true;
+    }
     const auto idle = LockMinutes[settings.get(Setting::Sleep)] * 60000;
     const bool waitingForQr = (page == Page::WeReadLogin && weread.state() == WeReadClient::State::Login) ||
         (page == Page::FanqieLogin && fanqieQrSize);
-    if (idle && page != Page::Transfer && !waitingForQr && !wereadJobActive && !fanqieJobActive && !fanqieCoverBusy &&
+    if (idle && page != Page::Transfer && !firmwareCheckActive && !firmwareWaitingForWifi && !waitingForQr && !wereadJobActive && !fanqieJobActive && !fanqieCoverBusy &&
         !recorder.recording() && !phone.transferring() &&
         millis() - lastInput >= idle) lock();
     delay(phone.transferring() ? 2 : 20);

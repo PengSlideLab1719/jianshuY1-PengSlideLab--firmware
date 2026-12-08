@@ -1,8 +1,11 @@
 #include "archive.h"
+#include "book_cache.h"
+#include "svg_raster_cover.h"
 
 #include <algorithm>
 #include <CrossMuxImage.h>
 #include <expat.h>
+#include <PdfToEpub.h>
 
 namespace {
 const char* property(const char** attrs, const char* name) {
@@ -154,6 +157,9 @@ struct Body {
     std::vector<Chapter>& anchors;
     File* progressMap;
     uint32_t spineIndex;
+    uint8_t* buffer;
+    size_t used = 0;
+    uint32_t position;
     String heading;
     Ruby ruby{};
     bool inRuby = false;
@@ -169,12 +175,30 @@ struct Body {
 
     Body(File& destination, const String& source, std::vector<Illustration>& images,
          std::vector<Ruby>& notes, std::vector<uint32_t>& dividers, std::vector<Chapter>& ids,
-         File* progress, uint32_t index)
+         File* progress, uint32_t index, uint8_t* scratch)
         : file(destination), document(source), illustrations(images), annotations(notes),
-          tableDividers(dividers), anchors(ids), progressMap(progress), spineIndex(index) {}
+          tableDividers(dividers), anchors(ids), progressMap(progress), spineIndex(index), buffer(scratch), position(file.position()) {}
+
+    void flush() {
+        if (!failed && used) failed = file.write(buffer, used) != used;
+        used = 0;
+    }
 
     void put(const char* text, size_t length) {
-        if (!failed && length) failed = file.write(reinterpret_cast<const uint8_t*>(text), length) != length;
+        if (failed || !length) return;
+        position += length;
+        if (!buffer) {
+            failed = file.write(reinterpret_cast<const uint8_t*>(text), length) != length;
+            return;
+        }
+        while (length && !failed) {
+            const size_t count = std::min(length, 8192 - used);
+            memcpy(buffer + used, text, count);
+            text += count;
+            length -= count;
+            used += count;
+            if (used == 8192) flush();
+        }
     }
 
     void newline() {
@@ -186,7 +210,7 @@ struct Body {
 
     void putSpace() {
         if (!space) return;
-        if (cellEnded) tableDividers.push_back(file.position());
+        if (cellEnded) tableDividers.push_back(position);
         put(" ", 1);
         space = cellEnded = false;
     }
@@ -212,7 +236,7 @@ struct Body {
             if (page.progressMap) {
                 const char* value = property(attrs, "n");
                 const String record = String(page.spineIndex) + '\t' + String(strtoul(value, nullptr, 10)) +
-                    '\t' + String(page.file.position()) + '\n';
+                    '\t' + String(page.position) + '\n';
                 if (page.progressMap->print(record) != record.length()) page.progressMap = nullptr;
             }
             return;
@@ -220,30 +244,30 @@ struct Body {
         if (block(tag) || !strcmp(tag, "br")) page.newline();
         const char* id = property(attrs, "id");
         if (*id && page.anchors.size() < 4096) {
-            page.anchors.push_back({page.document + '#' + id, uint32_t(page.file.position())});
+            page.anchors.push_back({page.document + '#' + id, uint32_t(page.position)});
         }
         if (headingTag(tag) && page.heading.isEmpty()) page.headingText = true;
         if (!strcmp(tag, "ruby")) {
             page.putSpace();
             page.inRuby = true;
-            page.ruby.start = page.file.position();
+            page.ruby.start = page.position;
         }
         if (!strcmp(tag, "img") || !strcmp(tag, "image")) {
             const String alt = property(attrs, "alt");
             page.newline();
-            const auto start = page.file.position();
+            const auto start = page.position;
             const String marker = alt.length() ? "[图片 " + alt + "]" : "[图片]";
             page.put(marker.c_str(), marker.length());
             page.put("\n", 1);
             const char* source = property(attrs, !strcmp(tag, "img") ? "src" : "xlink:href");
             if (!*source) source = property(attrs, "href");
-            if (*source) page.illustrations.push_back({uint32_t(start), uint32_t(page.file.position()),
+            if (*source) page.illustrations.push_back({uint32_t(start), uint32_t(page.position),
                                                       resolve(page.document, source), !strcmp(property(attrs, "data-y1-page"), "1")});
         }
         if (!strcmp(tag, "rt")) {
-            page.ruby.baseEnd = page.file.position();
+            page.ruby.baseEnd = page.position;
             page.put("（", 3);
-            page.ruby.noteStart = page.file.position();
+            page.ruby.noteStart = page.position;
             page.inNote = true;
         }
     }
@@ -256,9 +280,9 @@ struct Body {
         if (page.ignoring) return;
         if (headingTag(tag)) page.headingText = false;
         if (!strcmp(tag, "rt")) {
-            page.ruby.noteEnd = page.file.position();
+            page.ruby.noteEnd = page.position;
             page.put("）", 3);
-            page.ruby.after = page.file.position();
+            page.ruby.after = page.position;
             if (page.inRuby && page.ruby.start < page.ruby.baseEnd &&
                 page.ruby.noteStart < page.ruby.noteEnd) page.annotations.push_back(page.ruby);
             page.ruby.start = page.ruby.after;
@@ -304,6 +328,7 @@ static String imageCachePath(const String& source, int width, int height) {
 }
 
 void removeLocalImageCaches(fs::FS& storage, const String& bookPath) {
+    bookcache::invalidate(storage, bookPath);
     const int slash = bookPath.lastIndexOf('/');
     if (slash < 0) return;
     const String parent = slash ? bookPath.substring(0, slash) : "/";
@@ -335,7 +360,7 @@ bool BookArchive::open(const String& path, const String& sourcePath) {
     zip_.m_pIO_opaque = &zipFile_;
     zip_.m_pRead = [](void* opaque, mz_uint64 offset, void* buffer, size_t size) -> size_t {
         auto& file = *static_cast<File*>(opaque);
-        if (offset > UINT32_MAX || !file.seek(offset)) return 0;
+        if (offset > UINT32_MAX || (file.position() != offset && !file.seek(offset))) return 0;
         return file.read(static_cast<uint8_t*>(buffer), size);
     };
     opened_ = mz_zip_reader_init(&zip_, zipFile_.size(), 0);
@@ -344,6 +369,7 @@ bool BookArchive::open(const String& path, const String& sourcePath) {
 }
 
 void BookArchive::close() {
+    pending_.reset();
     if (opened_) mz_zip_reader_end(&zip_);
     zipFile_.close();
     sourcePath_.clear();
@@ -416,39 +442,106 @@ bool BookArchive::readMetadata() {
     return true;
 }
 
+struct EpubExtractState {
+    String opf;
+    Package package;
+    std::vector<Chapter> documents, anchors;
+    size_t next = 0;
+    bool done = false;
+    uint32_t savedLength = 0;
+
+    bool transferCursor(File& file, bool writing) {
+        bookcache::Stream io{file, writing};
+        uint32_t cursor = next;
+        io.number(cursor);
+        auto location = [&](Chapter& c) { io.text(c.name); io.number(c.position); io.number(c.spineIndex); };
+        io.list(documents, location, Chapter("", 0));
+        io.list(anchors, location, Chapter("", 0));
+        if (!io.ok || !cursor || documents.empty() || (!writing && file.position() != file.size())) return false;
+        next = cursor;
+        return true;
+    }
+};
+
+bool BookArchive::resumeLocalText(const String& base, std::vector<Chapter>& chapters, uint32_t length) {
+    File file = storage_.open(base + ".resume");
+    auto state = std::make_shared<EpubExtractState>();
+    if (!file || !transferLocalIndex(file, false, length, chapters, true) || !state->transferCursor(file, false)) return false;
+    state->savedLength = length;
+    pending_ = std::move(state);
+    return true;
+}
+
+bool BookArchive::checkpointLocalText(const String& base, std::vector<Chapter>& chapters, uint32_t length) {
+    if (!pending_ || pending_->savedLength == length) return true;
+    const String path = base + ".resume", temp = path + ".part";
+    File file = storage_.open(temp, FILE_WRITE);
+    bool ok = file && transferLocalIndex(file, true, length, chapters, true) && pending_->transferCursor(file, true);
+    file.close();
+    if (ok) {
+        bookcache::remove(storage_, path);
+        ok = storage_.rename(temp, path);
+    }
+    if (ok) pending_->savedLength = length;
+    else bookcache::remove(storage_, temp);
+    return ok;
+}
+
 bool BookArchive::extractEpub(const String& destination, std::vector<Chapter>& chapters, const String& progressMapPath,
                               EpubProgressChapters* progressChapters) {
-    const String opf = packagePath();
-    Package package;
-    if (opf.isEmpty() || !xml(opf, &package, Package::start, Package::end, Package::text)) return false;
-    title_ = package.title;
-    title_.trim();
-    author_ = package.author;
-    author_.trim();
-    cover_ = package.coverPath(opf);
-    File file = storage_.open(destination, FILE_WRITE);
-    if (!file) return false;
+    EpubExtractState state;
+    return extractUntil(state, destination, chapters, UINT32_MAX, progressMapPath, progressChapters);
+}
+
+bool BookArchive::extractUntil(EpubExtractState& state, const String& destination, std::vector<Chapter>& chapters,
+                               uint32_t target, const String& progressMapPath, EpubProgressChapters* progressChapters) {
+    if (state.opf.isEmpty()) {
+        state.opf = packagePath();
+        auto& opf = state.opf;
+        auto& package = state.package;
+        if (opf.isEmpty() || !xml(opf, &package, Package::start, Package::end, Package::text)) return false;
+        title_ = package.title;
+        title_.trim();
+        author_ = package.author;
+        author_.trim();
+        cover_ = package.coverPath(opf);
+    }
+    const auto& opf = state.opf;
+    const auto& package = state.package;
+    File file = storage_.open(destination, state.next ? FILE_APPEND : FILE_WRITE);
+    if (!file || (state.next && !file.seek(0, SeekEnd))) return false;
     File progressMap;
     if (progressMapPath.length()) {
         storage_.remove(progressMapPath);
         progressMap = storage_.open(progressMapPath, FILE_WRITE);
     }
-    std::vector<Chapter> documents, anchors;
+    auto& documents = state.documents;
+    auto& anchors = state.anchors;
     const auto extension = sourcePath_.substring(sourcePath_.lastIndexOf('.') + 1);
     const bool mobi = extension.equalsIgnoreCase("mobi");
     const bool localEpub = !progressChapters && extension.equalsIgnoreCase("epub");
-    for (const auto& id : package.spine) {
+    std::unique_ptr<uint8_t, decltype(&free)> scratch(static_cast<uint8_t*>(ps_malloc(8192)), free);
+    for (; state.next < package.spine.size();) {
+        const auto& id = package.spine[state.next++];
         auto found = std::find_if(package.items.begin(), package.items.end(), [&](const Item& item) { return item.id == id; });
         if (found == package.items.end()) continue;
         const auto offset = file.position();
         const String document = resolve(opf, found->path.c_str());
         Body body(file, document, illustrations_, ruby_, tableDividers_, anchors,
-                  progressMap ? &progressMap : nullptr, chapters.size());
+                  progressMap ? &progressMap : nullptr, chapters.size(), scratch.get());
         const size_t firstImage = illustrations_.size();
-        const bool parsed = xml(document, &body, Body::start, Body::end, Body::text);
-        if (body.failed) { file.close(); storage_.remove(destination); return false; }
-        if (file.position() == offset) continue;
+        bool parsed = true;
+        if (localEpub && found->media == "image/svg+xml") {
+            static constexpr char marker[] = "[图片]\n";
+            body.put(marker, sizeof(marker) - 1);
+            illustrations_.push_back({uint32_t(offset), body.position, document, true});
+        } else {
+            parsed = xml(document, &body, Body::start, Body::end, Body::text);
+        }
         if (!parsed) body.newline();
+        body.flush();
+        if (body.failed) { file.close(); storage_.remove(destination); return false; }
+        if (body.position == offset) continue;
         if ((mobi || localEpub) && parsed && !body.hasText && firstImage < illustrations_.size()) {
             // Assign whitespace to the adjacent scan without moving saved text offsets.
             illustrations_[firstImage].offset = offset;
@@ -473,7 +566,12 @@ bool BookArchive::extractEpub(const String& destination, std::vector<Chapter>& c
         documents.push_back({document, offset, uint32_t(chapters.size())});
         chapters.push_back({body.heading, offset, uint32_t(chapters.size()), progressChapters ? document : String()});
         yield();
+        if (state.next < package.spine.size() && body.position >= target) {
+            file.close();
+            return true;
+        }
     }
+    state.done = true;
     file.close();
     progressMap.close();
     if (progressChapters) progressChapters->spine = chapters;
@@ -519,6 +617,24 @@ bool BookArchive::extractEpub(const String& destination, std::vector<Chapter>& c
     }
     storage_.remove(destination);
     return false;
+}
+
+bool BookArchive::beginLocalText(const String& base, std::vector<Chapter>& chapters, uint32_t offset) {
+    pending_ = std::make_shared<EpubExtractState>();
+    // Keep at least several pages beyond the resume point ready before presenting the book.
+    return extendLocalText(base, chapters, std::min(offset, UINT32_MAX - 8192) + 8192);
+}
+
+bool BookArchive::extendLocalText(const String& base, std::vector<Chapter>& chapters, uint32_t target) {
+    if (!pending_) return true;
+    const String text = base + ".text";
+    bool ok = extractUntil(*pending_, text, chapters, target, "", nullptr);
+    if (!ok || pending_->done) {
+        pending_.reset();
+        if (ok) storeLocalIndex(base, chapters);
+        bookcache::remove(storage_, base + ".resume");
+    }
+    return ok;
 }
 
 bool BookArchive::hasSeparateCover() const {
@@ -597,9 +713,30 @@ bool BookArchive::drawImage(Screen& screen, unsigned index, int x, int y, int w,
     if (mode == 2) return false;
     String cachePath;
     mz_zip_archive_file_stat entry{};
-    if (cache && mz_zip_reader_file_stat(&zip_, index, &entry)) {
+    if (!mz_zip_reader_file_stat(&zip_, index, &entry)) return false;
+    const char* extension = strrchr(entry.m_filename, '.');
+    if (extension && !strcasecmp(extension, ".svg")) {
+        SvgRasterCover cover;
+        if (xml(entry.m_filename, &cover, SvgRasterCover::start, nullptr, nullptr) && cover.valid && !cover.href.empty()) {
+            const String raster = resolve(entry.m_filename, cover.href.c_str());
+            const char* suffix = strrchr(raster.c_str(), '.');
+            int target = mz_zip_reader_locate_file(&zip_, raster.c_str(), nullptr, 0);
+            if (target >= 0 && suffix && strcasecmp(suffix, ".svg")) {
+                float scale = std::min(w / cover.width, h / cover.height);
+                if (!enlarge) scale = std::min(1.0f, scale);
+                const int width = std::max(1, int(std::round(cover.width * scale)));
+                const int height = std::max(1, int(std::round(cover.height * scale)));
+                return drawImage(screen, target, x + (w - width) / 2, y + (h - height) / 2,
+                                 width, height, mode, cache, true);
+            }
+        }
+    }
+    const bool pdfObject = extension && !strcasecmp(extension, ".y1pdf") &&
+        sourcePath_.substring(sourcePath_.lastIndexOf('.') + 1).equalsIgnoreCase("pdf");
+    if (cache) {
         // The ZIP already stores this content identifier. Replacing a picture invalidates its pixels.
         cachePath = imageCachePath(sourcePath_, w, h) + (enlarge ? ".fit." : ".") + String(entry.m_crc32, HEX);
+        if (pdfObject) cachePath += "." + String(uint32_t(zipFile_.getLastWrite()));
     }
     if (drawCrossMuxImageCache(storage_, screen, cachePath, x, y, w, h, mode)) return true;
 
@@ -610,9 +747,14 @@ bool BookArchive::drawImage(Screen& screen, unsigned index, int x, int y, int w,
     auto write = [](void* context, mz_uint64, const void* bytes, size_t count) -> size_t {
         return static_cast<File*>(context)->write(static_cast<const uint8_t*>(bytes), count);
     };
-    const bool extracted = mz_zip_reader_extract_to_callback(&zip_, index, write, &image, 0);
+    bool extracted;
+    if (pdfObject) {
+        uint32_t object[3]{};
+        extracted = entry.m_uncomp_size == sizeof(object) && mz_zip_reader_extract_to_mem(&zip_, index, &object, sizeof(object), 0) &&
+            PdfToEpub::renderObject(storage_, sourcePath_.c_str(), object, image);
+    } else extracted = mz_zip_reader_extract_to_callback(&zip_, index, write, &image, 0);
     image.close();
-    const bool drawn = extracted && drawCrossMuxImage(storage_, screen, imagePath, x, y, w, h, mode, cachePath, enlarge);
+    const bool drawn = extracted && drawCrossMuxImage(storage_, screen, imagePath, x, y, w, h, mode, cachePath, enlarge, entry.m_filename);
     storage_.remove(imagePath);
     if (!drawn) {
         mz_zip_archive_file_stat stat{};

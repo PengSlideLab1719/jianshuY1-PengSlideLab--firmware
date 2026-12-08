@@ -19,7 +19,7 @@ enum class DecodeOutput : uint8_t {
   NativeGrayscale16,  // Gray8 samples directly to a borrowed native frame; no pixel cache.
 };
 
-enum class ImageRenderError : uint8_t { None, OutOfMemory, Failed, Cancelled };
+enum class ImageRenderError : uint8_t { None, OutOfMemory, Failed, Cancelled, UnsupportedEncoding };
 
 struct RenderConfig {
   int x, y;

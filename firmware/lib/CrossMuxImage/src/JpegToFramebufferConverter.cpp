@@ -3,7 +3,6 @@
 #include <BuildScratch.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
-#include <HalMemory.h>
 #include <HalStorage.h>
 #include <JPEGDEC.h>
 #include <Logging.h>
@@ -100,24 +99,6 @@ int32_t jpegSeek(JPEGFILE* pFile, int32_t pos) {
   if (!f->seek(pos)) return -1;
   pFile->iPos = pos;
   return pos;
-}
-
-// JPEGDEC carries its decode buffers inline. Allocate it only during active
-// decode and require both aggregate headroom and one sufficiently large block.
-constexpr size_t JPEG_DECODER_SIZE = sizeof(JPEGDEC);
-constexpr size_t MIN_FREE_HEAP_FOR_JPEG = JPEG_DECODER_SIZE + 16 * 1024;
-
-bool hasHeapForJpegDecoder(const char* operation) {
-  const auto available = HalMemory::getDefaultHeap();
-  if (available.freeBytes >= MIN_FREE_HEAP_FOR_JPEG && available.largestBlockBytes >= JPEG_DECODER_SIZE) return true;
-  const auto internal = HalMemory::getInternalHeap();
-  const auto psram = HalMemory::getPsramHeap();
-  LOG_ERR("JPG",
-          "Not enough heap for JPEG %s (default free=%zu largest=%zu need=%zu/%zu, "
-          "internal free=%zu largest=%zu, PSRAM free=%zu largest=%zu)",
-          operation, available.freeBytes, available.largestBlockBytes, MIN_FREE_HEAP_FOR_JPEG, JPEG_DECODER_SIZE,
-          internal.freeBytes, internal.largestBlockBytes, psram.freeBytes, psram.largestBlockBytes);
-  return false;
 }
 
 // Choose JPEGDEC's built-in scale factor for coarse downscaling.
@@ -350,9 +331,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
 }  // namespace
 
 bool JpegToFramebufferConverter::getDimensionsStatic(const std::string& imagePath, ImageDimensions& out) {
-  if (!hasHeapForJpegDecoder("dimensions")) return false;
-
-  auto jpeg = makeUniqueNoThrow<JPEGDEC>();
+  auto jpeg = memory::makeDecoder<JPEGDEC>();
   if (!jpeg) {
     LOG_ERR("JPG", "Failed to allocate JPEG decoder for dimensions");
     return false;
@@ -398,19 +377,14 @@ bool JpegToFramebufferConverter::decodeToFramebuffer(const std::string& imagePat
     return false;
   }
 
-  uint8_t* decoderScratch = cacheOnly ? buildscratch::claim(JPEG_DECODER_SIZE) : nullptr;
-  if (!decoderScratch && !hasHeapForJpegDecoder("decode")) {
-    if (config.error) *config.error = ImageRenderError::OutOfMemory;
-    return false;
-  }
-
-  std::unique_ptr<JPEGDEC> heapJpeg;
+  uint8_t* decoderScratch = cacheOnly ? buildscratch::claim(sizeof(JPEGDEC)) : nullptr;
+  memory::DecoderPtr<JPEGDEC> heapJpeg;
   JPEGDEC* jpeg = nullptr;
   if (decoderScratch) {
     LOG_DBG("JPG", "Using framebuffer scratch for cache-only decode");
     jpeg = ::new (static_cast<void*>(decoderScratch)) JPEGDEC();
   } else {
-    heapJpeg = makeUniqueNoThrow<JPEGDEC>();
+    heapJpeg = memory::makeDecoder<JPEGDEC>();
     jpeg = heapJpeg.get();
   }
   if (!jpeg) {

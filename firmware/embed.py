@@ -41,11 +41,13 @@ for name, raw in (
 web = project.parent / "web"
 assets = {
     "WebPage": web / "index.html",
+    "EpubImages": (web / "epub/jszip.min.js").read_bytes() + b";\n" +
+                  (web / "epub/prepare.js").read_bytes() + b"\nwindow.prepareEpubImages = prepareEpub;\n",
     "FontBake": web / "font/font-bake.mjs",
 }
 declarations = []
 for name, path in assets.items():
-    data = path.read_bytes()
+    data = path if isinstance(path, bytes) else path.read_bytes()
     lines = [
         ", ".join(f"0x{byte:02x}" for byte in data[index:index + 24])
         for index in range(0, len(data), 24)
