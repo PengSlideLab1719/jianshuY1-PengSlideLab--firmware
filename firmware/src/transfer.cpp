@@ -2,6 +2,7 @@
 #include "transfer.h"
 #include "archive.h"
 #include "book_cache.h"
+#include "txt_toc.h"
 #include "wallpaper.h"
 
 #include <esp_system.h>
@@ -116,6 +117,9 @@ void Transfer::routes() {
     });
     server_.on("/font/font-bake.mjs", HTTP_GET, [this] {
         server_.send_P(200, "text/javascript", reinterpret_cast<const char*>(FontBake), sizeof(FontBake));
+    });
+    server_.on("/txt-toc.mjs", HTTP_GET, [this] {
+        server_.send_P(200, "text/javascript; charset=utf-8", reinterpret_cast<const char*>(TxtToc), sizeof(TxtToc));
     });
     server_.on("/api/auth", HTTP_POST, [this] {
         if (failures_ >= 5 && millis() - failedAt_ < 15000) { error(429, "请等 15 秒后重试"); return; }
@@ -240,6 +244,27 @@ void Transfer::uploadDone() {
     if (!uploadOk_) { resetUpload(); error(400, "保存上传文件失败"); return; }
     uploadOk_ = false;
     const String path = std::move(uploadPath_);
+    if (server_.arg("txtToc") == "1") {
+        File book = txttoc::isLocalTxt(path) ? storage_.open(path) : File();
+        File index = storage_.open(UploadStage);
+        const bool found = book && !book.isDirectory();
+        const bool valid = found && txttoc::read(index, book.size());
+        book.close();
+        index.close();
+        if (!valid) {
+            storage_.remove(UploadStage);
+            error(409, found ? "TXT 章节目录与已保存的书不匹配或索引无效" : "阅读器找不到对应的 TXT");
+            return;
+        }
+        const auto target = bookcache::base(path) + txttoc::Suffix;
+        bookcache::remove(storage_, target);
+        if (storage_.rename(UploadStage, target)) json(200, "{}");
+        else {
+            storage_.remove(UploadStage);
+            error(500, "阅读器未能将 TXT 章节目录写入 SD 卡");
+        }
+        return;
+    }
     const String role = server_.arg("role");
     if (role.length()) {
         const auto* destination = wallpaperPath(role);
@@ -299,8 +324,12 @@ void Transfer::modify() {
         ok = !storage_.exists(to) && storage_.rename(path, to);
         if (ok) {
             BookImport::invalidate(storage_, path); BookImport::invalidate(storage_, to);
-            if (path.startsWith("/Books/")) removeLocalImageCaches(storage_, path);
-            if (to.startsWith("/Books/")) removeLocalImageCaches(storage_, to);
+            if (to.substring(0, 7).equalsIgnoreCase("/Books/")) removeLocalImageCaches(storage_, to);
+            if (txttoc::isLocalTxt(path) && txttoc::isLocalTxt(to)) {
+                const auto toc = bookcache::base(path) + txttoc::Suffix;
+                if (storage_.exists(toc)) storage_.rename(toc, bookcache::base(to) + txttoc::Suffix);
+            }
+            if (path.substring(0, 7).equalsIgnoreCase("/Books/")) removeLocalImageCaches(storage_, path);
         }
     } else {
         File file = storage_.open(path);

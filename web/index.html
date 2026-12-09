@@ -176,22 +176,28 @@ async function perform(operation) {
   catch (error) { report(error.message, true); }
 }
 
-function upload(path, file, role, prepared = false) {
+function upload(path, file, role, prepared = false, txtToc = false) {
   return new Promise((resolve, reject) => {
     const form = new FormData();
-    form.append('file', file);
+    if (txtToc) form.append('file', file, 'chapters.bin');
+    else form.append('file', file);
     const request = new XMLHttpRequest();
-    request.open('POST', '/api/' + endpoint('upload', role ? {path, role} : prepared ? {path, prepared:1} : {path}));
+    const options = role ? {path, role} : prepared ? {path, prepared: 1} : txtToc ? {path, txtToc: 1} : {path};
+    request.open('POST', '/api/' + endpoint('upload', options));
     request.setRequestHeader('Authorization', 'Bearer ' + token);
     const started = performance.now();
     request.upload.onprogress = event => {
       if (!event.lengthComputable) return;
-      const percent = Math.floor(event.loaded * 100 / event.total);
+      const percent = Math.min(99, Math.floor(event.loaded * 100 / event.total));
       const rate = event.loaded / Math.max(.1, (performance.now() - started) / 1000) / 1024;
       progress.value = percent;
-      report((app ? 'Wi-Fi · ' : '') + percent + '% · ' + rate.toFixed(1) + ' KB/s');
+      const stage = txtToc ? '正在发送 TXT 章节目录 · ' : '';
+      report(stage + (app ? 'Wi-Fi · ' : '') + percent + '% · ' + rate.toFixed(1) + ' KB/s');
     };
-    if (prepared) request.upload.onload = () => report('正在保存阅读索引');
+    request.upload.onload = () => {
+      progress.removeAttribute('value');
+      report(txtToc ? '正在保存 TXT 章节目录' : prepared ? '正在保存阅读索引' : '正在保存文件');
+    };
     request.onload = () => {
       if (request.status === 200) resolve();
       else {
@@ -213,9 +219,9 @@ async function send(operation, label) {
   progress.value = 0;
   report(app ? '正在通过 Wi-Fi 发送' : '正在发送');
   try {
-    await operation();
+    const message = await operation();
     progress.value = 100;
-    report(label);
+    report(typeof message === 'string' ? message : label);
   } catch (error) {
     progress.hidden = true;
     report(error.message, true);
@@ -629,6 +635,8 @@ uploadForm.addEventListener('submit', event => {
   const files = Array.from(source.files);
   if (files.some(file => !extension.test(file.name))) { report('请选择对应格式的文件', true); return; }
   send(async () => {
+    let txtChapters = 0, hasTxt = false;
+    const txtIssues = [];
     for (let file of files) {
       if (font && !/\.y1font$/i.test(file.name)) {
         report('正在生成阅读器字形包');
@@ -662,10 +670,38 @@ uploadForm.addEventListener('submit', event => {
           console.warn('EPUB 预处理失败，继续传书', error);
         }
       }
-      await upload(directory + '/' + file.name, file, '', prepared);
+      let txtToc = null;
+      if (!font && /\.txt$/i.test(file.name)) {
+        hasTxt = true;
+        report('正在识别 TXT 章节：' + file.name);
+        try {
+          const {prepareTxtToc} = await import('/txt-toc.mjs');
+          txtToc = await prepareTxtToc(file);
+          if (!txtToc) txtIssues.push('未找到章节标题');
+        } catch (error) {
+          txtIssues.push('手机未能识别章节');
+          console.warn('TXT 目录识别失败，继续传书', error);
+        }
+      }
+      const path = directory + '/' + file.name;
+      await upload(path, file, '', prepared);
+      if (txtToc) {
+        try {
+          await upload(path, txtToc.blob, '', false, true);
+          txtChapters += txtToc.count;
+        } catch (error) {
+          txtIssues.push(error.message);
+          console.warn('TXT 目录未保存', error);
+        }
+      }
     }
     source.value = '';
     await showManagedFiles(directory);
+    if (hasTxt) {
+      const details = txtChapters ? ['已生成 ' + txtChapters + ' 条 TXT 章节目录'] : [];
+      details.push(...new Set(txtIssues));
+      return ['书籍已进入书架', ...details].join('，');
+    }
   }, font ? '字体已保存，可在阅读器上选择' : '书籍已进入书架');
 });
 picture.addEventListener('change', () => perform(async () => {

@@ -107,6 +107,14 @@ bool fanqieChapterText(const char* html, bool knownReaderFont, std::string& text
 }
 }
 
+
+FanqieTextResult parseFanqieAppContent(const char* html, std::string& text) {
+    text.clear();
+    if (fanqieChapterText(html, true, text)) return FanqieTextResult::Ok;
+    text.clear();
+    return FanqieTextResult::UnsupportedFormat;
+}
+
 FanqieTextResult parseFanqieReader(const char* html, const char* bookId, const char* chapterId,
                                   std::string& text, ArduinoJson::Allocator* memory) {
     text.clear();

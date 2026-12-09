@@ -18,7 +18,7 @@ inline void invalidatePages(fs::FS& fs, const String& prefix) {
 }
 inline void invalidate(fs::FS& fs, const String& book) {
     const auto prefix = base(book);
-    for (auto suffix : {".idx", ".text", ".resume"}) remove(fs, prefix + suffix);
+    for (auto suffix : {".idx", ".text", ".resume", ".toc"}) remove(fs, prefix + suffix);
     invalidatePages(fs, prefix);
 }
 struct Stream {

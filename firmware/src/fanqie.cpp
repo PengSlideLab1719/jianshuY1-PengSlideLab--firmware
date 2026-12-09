@@ -1,5 +1,6 @@
 #include "fanqie.h"
 #include "fanqie_text.h"
+#include "fanqie_app_api.h"
 #include "fanqie_serial.h"
 #include "fanqie_cover_page.h"
 #include "online_tls.h"
@@ -311,6 +312,7 @@ bool FanqieClient::syncShelf() {
     serializeJson(output, cache);
     if (output.size() != books.size() || !saveFile(ShelfFile, cache.c_str(), cache.length())) return false;
     shelf_ = std::move(books);
+    ++bookRevision_;
     return true;
 }
 
@@ -629,13 +631,18 @@ bool FanqieClient::uploadProgress(const String& book, const fqprogress::Position
     };
     const auto result = fqprogress::uploadPosition(expected, local, read, write, [] { delay(650); });
     if (result == fqprogress::Upload::Conflict) error_ = "手机进度已变化，请重新比较";
-    if (result == fqprogress::Upload::Unconfirmed) error_ = "番茄未确认章内位置，请重新比较";
+    if (result == fqprogress::Upload::Unconfirmed) error_ = "番茄未确认新进度，请重新比较";
     if (result != fqprogress::Upload::Confirmed) return false;
     JsonDocument history;
     fqprogress::makeHistory(history, book.c_str(), confirmed.timestamp);
     String args;
     serializeJson(history, args);
-    return progressRequest(book, confirmed, MobileHistory, args);
+    if (!progressRequest(book, confirmed, MobileHistory, args)) return false;
+    fqprogress::Position current;
+    if (!readProgress(book, current)) return false;
+    if (current.samePlace(local) && current.timestamp >= confirmed.timestamp) return true;
+    error_ = "云端进度已变化，请重新比较";
+    return false;
 }
 
 bool FanqieClient::fetchCatalog(const FanqieBook& book, std::vector<FanqieChapter>* lookup) {
@@ -716,37 +723,23 @@ FanqieClient::Download FanqieClient::download(const FanqieBook& book, const Fanq
     const auto cache = cached(book, chapter);
     if (cache == Cache::Body) return Download::Body;
     const String path = chapterPath(book, chapter);
-    int http;
-    const String html = request(String(Host) + "/reader/" + chapter.id, http, session_);
+    std::string html;
+    if (!fqapp::fetchChapter(*preferences_, book.id, chapter.id, html, error_)) return Download::Failed;
     if (cancelled()) return Download::Cancelled;
-    if (http != 200) {
-        error_ = serviceError("番茄未返回可读正文", http);
+    std::string text;
+    if (parseFanqieAppContent(html.c_str(), text) != FanqieTextResult::Ok) {
+        Serial.printf("Y1 FQ unrecognized chapter format: %u bytes, paragraph=%d, embeddedNul=%d\n",
+                      unsigned(html.size()), html.find("<p") != html.npos, html.find('\0') != html.npos);
+        error_ = "番茄返回的章节格式暂不支持";
         return Download::Failed;
     }
-    std::string text;
-    const auto result = parseFanqieReader(html.c_str(), book.id.c_str(), chapter.id.c_str(), text, &jsonMemory);
-    if (cancelled()) return Download::Cancelled;
-    switch (result) {
-        case FanqieTextResult::Ok: break;
-        case FanqieTextResult::Preview:
-            if (cache == Cache::Preview) return Download::Preview;
-            break;
-        case FanqieTextResult::PreviewUnavailable:
-            if (cache == Cache::Preview) return Download::Preview;
-            error_ = "本章仅试读，暂无可保存片段";
-            return Download::PreviewUnavailable;
-        case FanqieTextResult::Unavailable: error_ = "番茄未返回可读正文"; return Download::Failed;
-        case FanqieTextResult::WrongChapter: error_ = "番茄未返回选中的章节"; return Download::Failed;
-        case FanqieTextResult::UnsupportedFormat: error_ = "正文格式不支持，未保存"; return Download::Failed;
-    }
-    const bool preview = result == FanqieTextResult::Preview;
-    const String title = preview ? String(PreviewPrefix) + chapter.title : chapter.title;
+    const String title = chapter.title;
     text.insert(0, (title + "\n\n").c_str());
     storage_->mkdir(bookDir(book));
     if (!saveFile(path, text.data(), text.size())) return Download::Failed;
     if (chaptersOffline_ && chaptersBookId_ == book.id) chaptersBookId_.clear();
     ++bookRevision_;
-    return preview ? Download::Preview : Download::Body;
+    return Download::Body;
 }
 
 FanqieClient::Batch FanqieClient::downloadRange(const FanqieBook& book, unsigned first, unsigned last) {

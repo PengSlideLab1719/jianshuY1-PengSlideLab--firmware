@@ -7,6 +7,7 @@
 - `firmware/lib/LowZag/` 使用 MIT。`firmware/lib/miniz/` 保留随附的许可证。`firmware/include/stb_image.h` 和 `firmware/include/stb_truetype.h` 保留文件末尾的双许可条款。
 - Arduino-ESP32、ESP-IDF 和工具链由 PlatformIO 提供。构建对 BLE 的适配在 `firmware/ble_reuse.py` 和 `firmware/src/ble_reuse.cpp` 中。
 - ArduinoJson 7.4.2 由 PlatformIO 提供，使用 MIT 许可证，版权归 Benoit Blanchon。许可证见 `firmware/licenses/ArduinoJson-MIT.txt`。
+- `firmware/src/fanqie_app_api.cpp` 的番茄 App reading 协议（设备注册、registerkey、batch_full、四神签名及正文解密）改写自 [fanqie.koplugin](https://github.com/hesan1232/fanqie.koplugin) 的 GPL-3.0-only 实现，版权归月读（AnkioTomas/moon）contributors；适用许可证见 `firmware/licenses/fanqie.koplugin-GPL-3.0.txt`。
 - `firmware/src/fanqie_text.cpp` 的网页字体字形映射来自 [fanqie.koplugin 的 content.lua](https://github.com/hesan1232/fanqie.koplugin/blob/main/fanqie/content.lua)，使用 GPL-3.0-only，许可证见 `firmware/licenses/fanqie.koplugin-GPL-3.0.txt`；与 AGPL v3 代码的组合按两份许可证的第 13 条分发。
 - `firmware/assets/unifont.bin` 从同目录的 GNU Unifont 16.0.04 HEX 文件生成。授权见 `Unifont-LICENSE.txt`，生成脚本为 `make-font.py`。
 - `firmware/assets/noto_sc.otf` 是 Noto Sans CJK SC 的字形子集。授权见 `NotoSansCJK-LICENSE.txt`，生成脚本为 `subset-noto.py`。输入为 Noto Sans CJK Regular 的 TTC 字体集。

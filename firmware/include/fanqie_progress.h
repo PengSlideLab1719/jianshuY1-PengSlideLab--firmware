@@ -37,12 +37,11 @@ Upload uploadPosition(const Position& expected, const Position& local, Read read
     Position current;
     if (!readCurrent(current)) return Upload::Failed;
     if (!(current == expected)) return Upload::Conflict;
-    if (current.samePlace(local)) return Upload::Confirmed;
     if (!writeLocal()) return Upload::Failed;
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
         if (attempt) waitForServer();
         if (!readCurrent(current)) return Upload::Failed;
-        if (current.samePlace(local)) return Upload::Confirmed;
+        if (current.samePlace(local) && current.timestamp > expected.timestamp) return Upload::Confirmed;
         if (!(current == expected)) {
             // The API may accept a chapter and timestamp while discarding its position.
             if (current.chapter == local.chapter && !current.cursor) return Upload::Unconfirmed;

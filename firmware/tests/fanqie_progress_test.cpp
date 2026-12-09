@@ -47,7 +47,12 @@ int main() {
     auto fetch = [&](Position& dest) { ++reads; dest = server; return true; };
     auto pause = [] {};
     auto write = [&] { ++writes; server = {"71", 2, phone}; return true; };
-    assert(uploadPosition(expected, expected, fetch, write, pause) == Upload::Confirmed && !writes);
+    assert(uploadPosition(expected, expected, fetch, [] { return true; }, pause) == Upload::Unconfirmed);
+    assert(uploadPosition(expected, expected, fetch, [&] {
+        server.timestamp = 2;
+        return true;
+    }, pause) == Upload::Confirmed);
+    server = expected;
     reads = 0;
     assert(uploadPosition(expected, sameChapter, fetch, write, pause) == Upload::Confirmed && reads == 2 && writes == 1);
     assert(uploadPosition(expected, nextChapter, fetch, write, pause) == Upload::Conflict && writes == 1);

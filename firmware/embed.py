@@ -44,6 +44,7 @@ assets = {
     "EpubImages": (web / "epub/jszip.min.js").read_bytes() + b";\n" +
                   (web / "epub/prepare.js").read_bytes() + b"\nwindow.prepareEpubImages = prepareEpub;\n",
     "FontBake": web / "font/font-bake.mjs",
+    "TxtToc": web / "txt-toc.mjs",
 }
 declarations = []
 for name, path in assets.items():

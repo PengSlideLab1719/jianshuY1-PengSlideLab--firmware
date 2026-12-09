@@ -130,6 +130,8 @@ String Library::drawCover(Screen& screen, const String& path, int x, int y, int 
             const bool ready = lower.endsWith(".epub") ? archive.readMetadata() : archive.openComic();
             if (archive.title().length()) preview->title = archive.title();
             preview->hasImage = ready && archive.cover(screen, x, y, CoverWidth, CoverHeight, mode);
+        } else if (lower.endsWith(".jpg")) {
+            preview->hasImage = drawImageFile(storage_, screen, path, x, y, CoverWidth, CoverHeight, mode);
         } else if (BookImport::accepts(lower)) {
             preview->hasImage = drawImportedCover(storage_, screen, path, x, y, mode);
         }
@@ -164,7 +166,7 @@ String Library::drawCover(Screen& screen, const String& path, int x, int y, int 
 }
 
 void Library::clearCovers() {
-    for (auto& cover : covers_) cover.path.clear();
+    for (auto& cover : covers_) cover.mode = -1;
     nextCover_ = 0;
 }
 

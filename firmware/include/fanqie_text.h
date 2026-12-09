@@ -7,3 +7,4 @@ enum class FanqieTextResult { Ok, Preview, PreviewUnavailable, Unavailable, Wron
 
 FanqieTextResult parseFanqieReader(const char* html, const char* bookId, const char* chapterId,
                                   std::string& text, ArduinoJson::Allocator* memory = nullptr);
+FanqieTextResult parseFanqieAppContent(const char* html, std::string& text);

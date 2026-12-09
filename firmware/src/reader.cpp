@@ -1,5 +1,6 @@
 #include "reader.h"
 #include "book_cache.h"
+#include "txt_toc.h"
 #include <BookImport.h>
 #include "weread.h"
 #include "y1_board.h"
@@ -209,7 +210,13 @@ bool Reader::open(String path, void (*progress)(unsigned, unsigned)) {
             }
         }
     }
-    if (mode_ == ReadingMode::Local && lower.endsWith(".txt")) pageCacheBase_ = bookcache::base(path);
+    if (mode_ == ReadingMode::Local && lower.endsWith(".txt")) {
+        pageCacheBase_ = bookcache::base(path);
+        if (txttoc::isLocalTxt(path)) {
+            File index = storage_.open(pageCacheBase_ + txttoc::Suffix);
+            txttoc::read(index, length_, &chapters_);
+        }
+    }
     resetPages();
     if (!pageCacheBase_.isEmpty()) loadPageCache();
     restorePosition(separateCover_ && previous == recent.end() ? CoverPosition : progress_.offset);
