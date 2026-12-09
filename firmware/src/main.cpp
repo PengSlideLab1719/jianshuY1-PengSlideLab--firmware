@@ -218,7 +218,9 @@ FanqieClient::Poll fanqiePoll = FanqieClient::Poll::Waiting;
 std::atomic<bool> fanqieJobDone{false}, fanqieCoverDraw{false};
 bool fanqieJobActive = false, fanqieSucceeded = false, waitingForFanqieWifi = false;
 bool fanqieNeighborPrefetchPending = false, fanqieNeighborBackground = false, fanqieNeighborAdvanceRequested = false;
-String fanqieNeighborSourcePath;
+String fanqieNeighborSourcePath, fanqieNeighborCheckedPath;
+bool fanqieNeighborFailed = false;
+constexpr char FanqieDownloadedEnd[] = "已到已下载章节末尾";
 Page fanqieReturn = Page::FanqieShelf;
 unsigned fanqieReturnFocus = 0, fanqieShelfFocus = 0;
 unsigned fanqieFirst = 0, fanqieLast = 0, fanqieCompleted = 0;
@@ -609,22 +611,25 @@ bool prepareWeReadQr() {
 
 void showBusyPopup(const char* heading, Y1Epd::Refresh mode = Y1Epd::Refresh::Frame);
 
-void scanWeReadWifi() {
-    showBusyPopup("正在扫描 Wi-Fi");
-    message.clear();
-    const bool scanned = wifiStation.startScan();
+void scanWifiChoices() {
     selection = 0;
-    dirty = true;
-    if (scanned && !wifiStation.connected() && wifiStation.networkSaved(0) && !wifiStation.networkSaved(1) &&
-        wifiStation.connectSaved(wifiStation.networkSsid(0))) return;
+    message.clear();
     phone.start(180000);
-    message = scanned ? "请选择 Wi-Fi" : "无法扫描 Wi-Fi";
+    if (!wifiStation.startScan()) message = "无法扫描 Wi-Fi";
+    dirty = true;
+}
+
+void showWifiChoicesAfterFailure() {
+    if (!wifiStation.hasScanResults()) scanWifiChoices();
+    else phone.start(180000);
+    message = "Wi-Fi 连接失败，请选择网络";
+    dirty = true;
 }
 
 void startWeReadWifi() {
     waitingForWeRead = true;
     enter(Page::Wifi);
-    if (!wifiStation.connecting()) scanWeReadWifi();
+    if (!wifiStation.connectKnown()) showWifiChoicesAfterFailure();
 }
 
 void captureFanqieQr(esp_qrcode_handle_t qr) {
@@ -704,7 +709,7 @@ void requestFanqieJob(FanqieJob job) {
     if (!wifiStation.connected()) {
         waitingForFanqieWifi = true;
         enter(Page::Wifi);
-        if (!wifiStation.connecting() && !wifiStation.connectKnown()) scanWeReadWifi();
+        if (!wifiStation.connectKnown()) showWifiChoicesAfterFailure();
     } else if (!startFanqieJob(job)) {
         fanqieSyncLogin = false;
         enter(fanqieReturn, fanqieReturnFocus);
@@ -767,6 +772,8 @@ bool prepareBook(const String& book, uint32_t position = UINT32_MAX);
 
 bool openNeighbor() {
     if (!prepareBook(FanqieClient::chapterPath(fanqieBook, fanqieChapter))) return false;
+    fanqieNeighborCheckedPath.clear();
+    fanqieNeighborFailed = false;
     reader.goToTextEdge(fanqieNeighborDirection < 0);
     reader.save();
     enterReaderWithFullRefresh();
@@ -774,35 +781,49 @@ bool openNeighbor() {
 }
 
 void failFanqieNeighborPrefetch(const String& reason);
-bool beginFanqieNeighborPrefetch(const FanqieChapter& chapter, const String& sourcePath, bool advance);
+void beginFanqieNeighborPrefetch(const FanqieChapter& chapter, const String& sourcePath, bool advance);
 void maybePrefetchFanqieNeighbor();
 void finishFanqieNeighborPrefetch(bool downloaded);
 
 bool turnReadingPage(int direction) {
     if (page != Page::Reader || !reader.ready()) return false;
     if (readingMode != ReadingMode::Fanqie) return reader.move(direction);
-    if (reader.move(direction, false)) return true;
+    if (reader.move(direction, false)) {
+        fanqieNeighborAdvanceRequested = false;
+        if (message == FanqieDownloadedEnd) message.clear();
+        return true;
+    }
     const String path = reader.path();
     const int slash = path.lastIndexOf('/');
     if (!path.startsWith("/Fanqie/") || slash < 9) return false;
-    const String id = path.substring(8, slash);
-    if (fanqieBook.id != id) fanqieBook = fanqie.bookById(id);
+    if (fanqieNeighborPrefetchPending) {
+        if (direction > 0 && fanqieNeighborSourcePath == path) fanqieNeighborAdvanceRequested = true;
+        return false;
+    }
+    if (fanqieJobActive) return false;
+
     const bool onlineCatalog = readerReturnPage == Page::FanqieCatalog;
-    if (!fanqie.adjacent(fanqieBook, path.substring(slash + 1, path.length() - 4), direction,
-                         !onlineCatalog, fanqieChapter)) {
-        message = fanqie.error(); dirty = true; return false;
+    if (!onlineCatalog && direction > 0 && fanqieNeighborCheckedPath == path && fanqieNeighborFailed) {
+        message = FanqieDownloadedEnd;
+        dirty = true;
+        return false;
+    }
+    const String id = path.substring(8, slash);
+    const String chapterId = path.substring(slash + 1, path.length() - 4);
+    if (fanqieBook.id != id) fanqieBook = fanqie.bookById(id);
+    const bool downloadedOrder = !onlineCatalog && direction < 0;
+    bool found = fanqie.adjacent(fanqieBook, chapterId, direction, downloadedOrder, fanqieChapter);
+    if (!found && !onlineCatalog && !downloadedOrder)
+        found = fanqie.adjacent(fanqieBook, chapterId, direction, true, fanqieChapter);
+    if (!found) {
+        message = fanqie.error();
+        dirty = true;
+        return false;
     }
     fanqieNeighborDirection = direction;
     if (fanqie.cached(fanqieBook, fanqieChapter) == FanqieClient::Cache::Missing) {
-        if (onlineCatalog && direction > 0) {
-            if (!fanqieNeighborPrefetchPending && !beginFanqieNeighborPrefetch(fanqieChapter, path, true)) return false;
-            if (fanqieNeighborPrefetchPending && fanqieNeighborSourcePath == path) {
-                fanqieNeighborAdvanceRequested = true;
-                return false;
-            }
-            return false;
-        }
-        requestFanqieJob(FanqieJob::Neighbor);
+        if (direction > 0) beginFanqieNeighborPrefetch(fanqieChapter, path, true);
+        else requestFanqieJob(FanqieJob::Neighbor);
         return false;
     }
     return openNeighbor();
@@ -846,43 +867,52 @@ void restoreFanqieCatalog(const String& bookId, unsigned focus, bool offline = f
     enter(offline ? Page::FanqieCachedCatalog : Page::FanqieCatalog, focus);
 }
 
-void failFanqieNeighborPrefetch(const String& reason) {
-    const String sourcePath = fanqieNeighborSourcePath;
-    const bool returnToCatalog = page == Page::Reader && reader.ready() && reader.path() == sourcePath &&
-        readerReturnPage == Page::FanqieCatalog;
+bool readingFanqieNeighborSource() {
+    return page == Page::Reader && readingMode == ReadingMode::Fanqie && reader.ready() &&
+        reader.path() == fanqieNeighborSourcePath;
+}
+
+void clearFanqieNeighborPrefetch() {
     fanqieNeighborPrefetchPending = false;
     fanqieNeighborBackground = false;
     fanqieNeighborAdvanceRequested = false;
     fanqieNeighborSourcePath.clear();
-    if (!returnToCatalog) return;
-    reader.save();
-    restoreFanqieCatalog(readerReturnLocation, readerReturnFocus);
-    message = reason;
+}
+
+void reportFanqieNeighborFailure(const String& reason) {
+    if (readerReturnPage == Page::FanqieCatalog) {
+        reader.save();
+        restoreFanqieCatalog(readerReturnLocation, readerReturnFocus);
+        message = reason;
+    } else {
+        fanqieNeighborFailed = true;
+        message = FanqieDownloadedEnd;
+    }
     dirty = true;
 }
 
-bool beginFanqieNeighborPrefetch(const FanqieChapter& chapter, const String& sourcePath, bool advance) {
-    if (fanqieNeighborPrefetchPending) {
-        if (fanqieNeighborSourcePath != sourcePath || fanqieChapter.id != chapter.id) return false;
-        fanqieNeighborAdvanceRequested = fanqieNeighborAdvanceRequested || advance;
-        return true;
-    }
+void failFanqieNeighborPrefetch(const String& reason) {
+    const bool sameReader = readingFanqieNeighborSource();
+    clearFanqieNeighborPrefetch();
+    if (sameReader) reportFanqieNeighborFailure(reason);
+}
+
+void beginFanqieNeighborPrefetch(const FanqieChapter& chapter, const String& sourcePath, bool advance) {
     fanqieChapter = chapter;
     fanqieNeighborDirection = 1;
     fanqieNeighborSourcePath = sourcePath;
+    fanqieNeighborCheckedPath = sourcePath;
+    fanqieNeighborFailed = false;
     fanqieNeighborPrefetchPending = true;
     fanqieNeighborAdvanceRequested = advance;
-    if (!wifiStation.connected() && !wifiStation.connecting() && !wifiStation.connectKnown()) {
+    if (!wifiStation.connected() && !wifiStation.connecting() && !wifiStation.connectKnown())
         failFanqieNeighborPrefetch("Wi-Fi 连接失败，已返回书籍目录");
-        return false;
-    }
-    return true;
 }
 
 void maybePrefetchFanqieNeighbor() {
     if (page != Page::Reader || !reader.ready() || readingMode != ReadingMode::Fanqie ||
-        readerReturnPage != Page::FanqieCatalog || !reader.path().startsWith("/Fanqie/") ||
-        !reader.indexComplete() || !reader.pageCount() || fanqieNeighborPrefetchPending) return;
+        !reader.path().startsWith("/Fanqie/") || reader.path() == fanqieNeighborCheckedPath ||
+        !reader.indexComplete() || !reader.pageCount() || fanqieNeighborPrefetchPending || fanqieJobActive) return;
     const size_t pageNumber = reader.pageNumber();
     const size_t totalPages = reader.pageCount();
     if (!pageNumber || pageNumber > totalPages || totalPages - pageNumber >= 5) return;
@@ -890,6 +920,8 @@ void maybePrefetchFanqieNeighbor() {
     const String path = reader.path();
     const int slash = path.lastIndexOf('/');
     if (slash < 9) return;
+    fanqieNeighborCheckedPath = path;
+    fanqieNeighborFailed = false;
     const String bookId = path.substring(8, slash);
     if (fanqieBook.id != bookId) fanqieBook = fanqie.bookById(bookId);
     FanqieChapter next;
@@ -899,27 +931,18 @@ void maybePrefetchFanqieNeighbor() {
 }
 
 void finishFanqieNeighborPrefetch(bool downloaded) {
-    const String sourcePath = fanqieNeighborSourcePath;
-    const bool sameReader = page == Page::Reader && reader.ready() && reader.path() == sourcePath &&
-        readerReturnPage == Page::FanqieCatalog;
-    const bool advance = fanqieNeighborAdvanceRequested;
-    fanqieNeighborPrefetchPending = false;
-    fanqieNeighborBackground = false;
-    fanqieNeighborAdvanceRequested = false;
-    fanqieNeighborSourcePath.clear();
-    if (!sameReader) return;
     if (!downloaded) {
-        reader.save();
-        restoreFanqieCatalog(readerReturnLocation, readerReturnFocus);
-        message = fanqie.error().isEmpty() ? String("下一章下载失败，已返回书籍目录") : fanqie.error();
-        dirty = true;
+        failFanqieNeighborPrefetch(fanqie.error().isEmpty() ?
+            String("下一章下载失败，已返回书籍目录") : fanqie.error());
         return;
     }
+    const bool advance = readingFanqieNeighborSource() && fanqieNeighborAdvanceRequested;
+    const String sourcePath = fanqieNeighborSourcePath;
+    const auto sourceOffset = reader.textOffset();
+    clearFanqieNeighborPrefetch();
     if (advance && !openNeighbor()) {
-        reader.save();
-        restoreFanqieCatalog(readerReturnLocation, readerReturnFocus);
-        message = "无法打开下一章，已返回书籍目录";
-        dirty = true;
+        if (readerReturnPage != Page::FanqieCatalog) prepareBook(sourcePath, sourceOffset);
+        reportFanqieNeighborFailure("无法打开下一章，已返回书籍目录");
     }
 }
 
@@ -1144,7 +1167,10 @@ void serviceFanqie() {
         }
     }
     if (fanqieNeighborPrefetchPending && !fanqieNeighborBackground) {
-        if (wifiStation.connected()) {
+        if (!readingFanqieNeighborSource()) {
+            fanqieNeighborCheckedPath.clear();
+            clearFanqieNeighborPrefetch();
+        } else if (!wifiStation.connecting() && wifiStation.connected()) {
             if (!fanqieJobActive && !wereadJobActive && !weread.busyLogin() && !fanqieCoverBusy) {
                 fanqieNeighborBackground = true;
                 if (!startFanqieJob(FanqieJob::Neighbor))
@@ -2046,9 +2072,10 @@ void render(bool fullRefresh = false) {
             }
             break;
         case Page::Wifi:
-            if (wifiStation.connecting()) {
+            if (wifiStation.connecting() || wifiStation.scanning()) {
                 title("Wi-Fi");
-                drawBusyPopup("正在连接 Wi-Fi", wifiStation.ssid());
+                if (wifiStation.scanning()) drawBusyPopup("正在扫描 Wi-Fi");
+                else drawBusyPopup("正在连接 Wi-Fi", wifiStation.ssid());
                 hints("返回", "", "", "");
                 break;
             }
@@ -2566,6 +2593,8 @@ void openBook(String book, bool rememberOrigin, bool compare, uint32_t position)
         readerReturnPage = page;
         readerReturnFocus = selection;
         readerReturnLocation = location;
+        fanqieNeighborCheckedPath.clear();
+        fanqieNeighborFailed = false;
     }
     if (rememberOrigin && (!reader.ready() || reader.path() != book) && book.endsWith(".epub"))
         showBusyPopup("正在打开书籍");
@@ -3006,8 +3035,13 @@ void startFirmwareUpdateCheck() {
     firmwareCheckResult.clear();
     firmwareUpdateUrl.clear();
     if (wifiStation.connected()) fetchFirmwareManifest();
-    else if (wifiStation.connectKnown()) firmwareWaitingForWifi = true;
-    else firmwareCheckResult = "请先通过手机配网";
+    else {
+        firmwareWaitingForWifi = true;
+        if (!wifiStation.connectKnown()) {
+            enter(Page::Wifi);
+            showWifiChoicesAfterFailure();
+        }
+    }
     dirty = true;
 }
 
@@ -3022,10 +3056,15 @@ void captureFirmwareQr(esp_qrcode_handle_t qr) {
 
 void serviceFirmwareCheck() {
     if (firmwareWaitingForWifi && !wifiStation.connecting()) {
-        firmwareWaitingForWifi = false;
-        if (wifiStation.connected()) fetchFirmwareManifest();
-        else firmwareCheckResult = "Wi-Fi 连接失败";
-        if (page == Page::About) dirty = true;
+        if (wifiStation.connected()) {
+            firmwareWaitingForWifi = false;
+            if (page == Page::Wifi) enter(Page::About);
+            fetchFirmwareManifest();
+            dirty = true;
+        } else if (page == Page::About) {
+            enter(Page::Wifi);
+            showWifiChoicesAfterFailure();
+        }
     }
     if (!firmwareCheckDone.exchange(false)) return;
     firmwareCheckActive = false;
@@ -3142,7 +3181,7 @@ void restoreLockedPage() {
         case Page::Books: scan(location, target, focus); break;
         case Page::Wifi:
             enter(target, focus);
-            scanWeReadWifi();
+            scanWifiChoices();
             break;
         case Page::WeReadLoading:
             enter(Page::WeReadShelf, focus);
@@ -3216,6 +3255,10 @@ void previous() {
         case Page::Home: break;
         case Page::ReadingModes: enter(readingModesReturn, readingModesReturnFocus); break;
         case Page::About:
+            if (firmwareWaitingForWifi) {
+                firmwareWaitingForWifi = false;
+                wifiStation.stop();
+            }
             if (firmwareQrSize) { firmwareQrSize = 0; dirty = true; }
             else enter(Page::Home, settingsGroupCount - 2);
             break;
@@ -3226,18 +3269,26 @@ void previous() {
                 waitingForFanqieWifi = false;
                 fanqieSyncLogin = false;
                 phone.stop();
-                if (wifiStation.connecting()) wifiStation.stop();
+                if (wifiStation.connecting() || wifiStation.scanning()) wifiStation.stop();
                 enter(fanqieReturn, fanqieReturnFocus);
             } else if (waitingForWeRead) {
                 waitingForWeRead = false;
                 phone.stop();
-                if (wifiStation.connecting()) wifiStation.stop();
+                if (wifiStation.connecting() || wifiStation.scanning()) wifiStation.stop();
                 if (wereadJob == WeReadJob::Compare || wereadJob == WeReadJob::Apply) finishWeReadProgress();
                 else if (wereadJob == WeReadJob::Upload) enter(Page::WeReadProgress, wereadCloudMapped ? 1 : 0);
                 else if (canCancelWeReadDownload()) returnFromWeReadDownload();
                 else if (wereadJob == WeReadJob::OpenShelf) enter(Page::Home, WeReadHomeOnlineAction);
                 else enter(Page::WeReadShelf, wereadJob == WeReadJob::Details ? wereadShelfFocus : 0);
-            } else enter(Page::Home, 3);
+            } else if (firmwareWaitingForWifi) {
+                firmwareWaitingForWifi = false;
+                phone.stop();
+                if (wifiStation.connecting() || wifiStation.scanning()) wifiStation.stop();
+                enter(Page::About);
+            } else {
+                if (wifiStation.connecting() || wifiStation.scanning()) wifiStation.stop();
+                enter(Page::Home, 3);
+            }
             break;
         case Page::FanqieLogin:
             fanqieQrSize = 0;
@@ -3766,7 +3817,7 @@ void confirm() {
             break;
         case Page::Wifi:
             if (selection == wifiStation.networkCount()) {
-                scanWeReadWifi();
+                scanWifiChoices();
             } else if (wifiStation.networkSaved(selection)) {
                 message = wifiStation.connectSaved(wifiStation.networkSsid(selection)) ? "正在连接 Wi-Fi" : "连接失败";
                 if (waitingForWeRead || waitingForFanqieWifi) phone.start(180000);
@@ -4181,7 +4232,9 @@ void handleWifiPassword(Key key, bool front, int direction) {
 
 void handle(const Event& event) {
     lastInput = millis();
-    if (fanqieJobActive) {
+    const bool readerFlip = page == Page::Reader && dialog == Dialog::None &&
+        (event.key == Key::Three || event.key == Key::Four || event.key == Key::Up || event.key == Key::Down);
+    if (fanqieJobActive && !(fanqieNeighborBackground && readerFlip)) {
         if (fanqieJob == FanqieJob::Poll && page == Page::FanqieLogin && event.key == Key::One) {
             previous();
             return;
@@ -4199,7 +4252,10 @@ void handle(const Event& event) {
             weread.cancelLogin();
             wereadQrReady = false;
         }
-        if (page == Page::Wifi) waitingForWeRead = waitingForFanqieWifi = false;
+        if (page == Page::Wifi || firmwareWaitingForWifi) {
+            waitingForWeRead = waitingForFanqieWifi = firmwareWaitingForWifi = false;
+            if (wifiStation.connecting() || wifiStation.scanning()) wifiStation.stop();
+        }
         fanqieSyncLogin = false;
         wereadForegroundWaiting = false;
         if (page == Page::Transfer) stopTransfer();
@@ -4216,7 +4272,7 @@ void handle(const Event& event) {
         dirty = true;
         return;
     }
-    if (page == Page::WeReadLoading || (page == Page::Wifi && wifiStation.connecting())) {
+    if (page == Page::WeReadLoading || (page == Page::Wifi && (wifiStation.connecting() || wifiStation.scanning()))) {
         if (event.key == Key::One && !wereadForegroundWaiting) previous();
         return;
     }
@@ -4635,11 +4691,17 @@ void loop() {
     const bool bluetooth = phone.on();
     const unsigned settingsBefore = settings.revision();
     const bool wifiWasConnecting = wifiStation.connecting();
+    const bool wifiWasScanning = wifiStation.scanning();
+    const String wifiPreviousSsid = page == Page::Wifi && wifiWasConnecting ? wifiStation.ssid() : String();
     wifiStation.tick();
-    if (page == Page::Wifi && wifiWasConnecting && !wifiStation.connecting() && !wifiStation.connected()) {
-        phone.start(180000);
-        message = "连接失败";
-        dirty = true;
+    if (page == Page::Wifi) {
+        dirty = dirty || wifiWasScanning != wifiStation.scanning() ||
+            (wifiWasConnecting && wifiPreviousSsid != wifiStation.ssid());
+        if (wifiWasConnecting && !wifiStation.connecting() && !wifiStation.connected()) {
+            showWifiChoicesAfterFailure();
+        } else if (wifiWasScanning && !wifiStation.scanning() && !wifiStation.connecting() && !message.length()) {
+            message = wifiStation.hasScanResults() ? "请选择 Wi-Fi" : "无法扫描 Wi-Fi";
+        }
     }
     if (wereadWifiConnected != wifiStation.connected()) {
         wereadWifiConnected = wifiStation.connected();
@@ -4901,7 +4963,8 @@ void loop() {
         (page == Page::WeReadLogin && weread.state() == WeReadClient::State::Login) ||
         page == Page::WeReadDetail || page == Page::WeReadIntro || page == Page::WeReadRange ||
          page == Page::WeReadProgress || page == Page::FanqieLogin || fanqieJobActive || fanqieCoverBusy ||
-        wereadJobActive || weread.busyLogin() || wifiStation.connecting() || fanqieNeighborPrefetchPending) {
+        wereadJobActive || weread.busyLogin() || wifiStation.connecting() || wifiStation.scanning() ||
+        fanqieNeighborPrefetchPending) {
         wereadWifiUsedAt = millis();
     } else if (millis() - wereadWifiUsedAt > 3000) {
         wifiStation.stop();

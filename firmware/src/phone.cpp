@@ -176,6 +176,7 @@ void Phone::stop() {
     commandParts_.clear();
     payloadType_.clear();
     wifiStatus_.clear();
+    wifiScanPending_ = false;
 }
 
 void Phone::notify(BLECharacteristic* characteristic, const String& value) {
@@ -214,6 +215,7 @@ void Phone::notifyHotspot(bool open) {
 void Phone::tick() {
     if (!active_) return;
     if (!connected_) {
+        wifiScanPending_ = false;
         greeted_ = false;
         if (uploading_) cancelUpload();
         if (reading_) closeRead();
@@ -227,6 +229,17 @@ void Phone::tick() {
         if (status != wifiStatus_) {
             wifiStatus_ = status;
             notify(event_, "wifi status " + status);
+        }
+        if (wifiScanPending_ && !station_.scanning()) {
+            wifiScanPending_ = false;
+            if (station_.hasScanResults()) {
+                for (int i = 0; i < station_.networkCount(); ++i) {
+                    notify(event_, "wifi network " + String(i) + ' ' +
+                        String(station_.networkSaved(i) ? 1 : 0) + ' ' +
+                        String(station_.networkRssi(i)) + ' ' + station_.networkSsid(i));
+                }
+                notify(event_, "wifi scan end");
+            } else notify(event_, "wifi scan error");
         }
     }
     if (lockOnly_) {
@@ -508,16 +521,8 @@ void Phone::processCommand(const String& value) {
     }
     if (!lockOnly_ && value == "wifi scan") {
         notify(event_, "wifi scan begin");
-        if (!station_.startScan()) {
-            notify(event_, "wifi scan error");
-            return;
-        }
-        for (int i = 0; i < station_.networkCount(); ++i) {
-            notify(event_, "wifi network " + String(i) + ' ' +
-                String(station_.networkSaved(i) ? 1 : 0) + ' ' +
-                String(station_.networkRssi(i)) + ' ' + station_.networkSsid(i));
-        }
-        notify(event_, "wifi scan end");
+        wifiScanPending_ = station_.startScan();
+        if (!wifiScanPending_) notify(event_, "wifi scan error");
         return;
     }
     if (!lockOnly_ && value == "wifi status") {

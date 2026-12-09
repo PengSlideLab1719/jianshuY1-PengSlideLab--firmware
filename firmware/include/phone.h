@@ -95,4 +95,5 @@ private:
     size_t expectedBytes_ = 0, receivedBytes_ = 0;
     File receiving_;
     String wifiStatus_;
+    bool wifiScanPending_ = false;
 };

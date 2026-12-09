@@ -11,7 +11,9 @@ public:
     void begin();
     void tick();
     bool connected() const { return WiFi.status() == WL_CONNECTED; }
-    bool connecting() const { return connecting_; }
+    bool connecting() const { return connecting_ || tryingKnown_; }
+    bool scanning() const { return scanning_; }
+    bool hasScanResults() const { return hasScanResults_; }
     bool connectKnown();
     void stop();
     String ssid() const { return connected() ? WiFi.SSID() : connectingSsid_; }
@@ -39,10 +41,19 @@ private:
     bool scanOpen_[20]{};
     int scanCount_ = 0;
     bool scanning_ = false;
+    bool hasScanResults_ = false;
+    bool tryingKnown_ = false;
+    unsigned triedKnown_ = 0;
     bool connecting_ = false;
     String connectingSsid_;
     SavedNetwork pendingSave_;
     uint32_t connectStarted_ = 0;
+    bool scan();
+    void collectScanResults(int count);
+    void cancelScan();
+    void finishKnown();
+    bool tryKnown(int slot);
+    bool tryNextKnown();
     void load();
     int savedSlot(const String& ssid) const;
     void saveNetwork(const String& ssid, const String& password);

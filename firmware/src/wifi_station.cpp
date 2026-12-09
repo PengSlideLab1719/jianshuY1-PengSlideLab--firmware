@@ -1,5 +1,6 @@
 #include "wifi_station.h"
 #include <algorithm>
+#include <esp_wifi.h>
 
 namespace { constexpr uint32_t ConnectTimeoutMs = 15000; }
 
@@ -11,17 +12,56 @@ void WifiStation::begin() {
 }
 
 bool WifiStation::connectKnown() {
-    if (connected() || connecting_) return true;
+    if (connected() || connecting()) return true;
+    if (std::none_of(std::begin(saved_), std::end(saved_), [](const auto& network) {
+        return network.ssid.length();
+    })) return false;
+
+    triedKnown_ = 0;
+    hasScanResults_ = false;
+    tryingKnown_ = true;
+    WiFi.setAutoReconnect(false);
     const int recent = savedSlot(preferences_.getString("last", ""));
-    if (recent >= 0 && saved_[recent].ssid.length()) return connect(saved_[recent].ssid, saved_[recent].password);
-    for (const auto& network : saved_) {
-        if (network.ssid.length()) return connect(network.ssid, network.password);
+    if (recent >= 0) {
+        cancelScan();
+        if (tryKnown(recent)) return true;
+    }
+    if (scan()) return true;
+    finishKnown();
+    return false;
+}
+
+bool WifiStation::tryKnown(int slot) {
+    triedKnown_ |= 1u << slot;
+    return connect(saved_[slot].ssid, saved_[slot].password);
+}
+
+bool WifiStation::tryNextKnown() {
+    for (int i = 0; i < scanCount_; ++i) {
+        const int slot = savedSlot(scanSsids_[i]);
+        if (slot >= 0 && !(triedKnown_ & (1u << slot)) && tryKnown(slot)) return true;
     }
     return false;
 }
 
+void WifiStation::finishKnown() {
+    if (!tryingKnown_) return;
+    tryingKnown_ = false;
+    WiFi.setAutoReconnect(true);
+}
+
+void WifiStation::cancelScan() {
+    if (!scanning_) return;
+    esp_wifi_scan_stop();
+    WiFi.scanDelete();
+    scanning_ = false;
+}
+
 void WifiStation::stop() {
+    cancelScan();
+    finishKnown();
     connecting_ = false;
+    connectingSsid_.clear();
     pendingSave_ = {};
     if (WiFi.getMode() == WIFI_STA) WiFi.mode(WIFI_OFF);
 }
@@ -34,6 +74,7 @@ void WifiStation::load() {
 }
 
 int WifiStation::savedSlot(const String& ssid) const {
+    if (ssid.isEmpty()) return -1;
     for (unsigned i = 0; i < SlotCount; ++i) if (saved_[i].ssid == ssid) return int(i);
     return -1;
 }
@@ -51,6 +92,14 @@ bool WifiStation::connect(const String& ssid, const String& password) {
 }
 
 void WifiStation::tick() {
+    if (scanning_) {
+        const int count = WiFi.scanComplete();
+        if (count == WIFI_SCAN_RUNNING) return;
+        scanning_ = false;
+        collectScanResults(count);
+        if (tryingKnown_ && !tryNextKnown()) finishKnown();
+        return;
+    }
     if (!connecting_) return;
     if (connected() && WiFi.SSID() == connectingSsid_) {
         connecting_ = false;
@@ -60,12 +109,14 @@ void WifiStation::tick() {
         }
         if (preferences_.getString("last", "") != connectingSsid_)
             preferences_.putString("last", connectingSsid_);
+        finishKnown();
         return;
     }
     if (millis() - connectStarted_ >= ConnectTimeoutMs) {
         connecting_ = false;
         pendingSave_ = {};
         WiFi.disconnect(false, false);
+        if (tryingKnown_ && !(hasScanResults_ ? tryNextKnown() : scan())) finishKnown();
     }
 }
 
@@ -77,11 +128,21 @@ String WifiStation::statusText() const {
 }
 
 bool WifiStation::startScan() {
-    if (scanning_) return false;
+    return !connecting() && scan();
+}
+
+bool WifiStation::scan() {
+    if (scanning_) return true;
     WiFi.mode(WIFI_STA);
-    scanning_ = true;
+    connectingSsid_.clear();
+    hasScanResults_ = false;
     scanCount_ = 0;
-    const int count = WiFi.scanNetworks(false, true);
+    scanning_ = WiFi.scanNetworks(true, true) == WIFI_SCAN_RUNNING;
+    return scanning_;
+}
+
+void WifiStation::collectScanResults(int count) {
+    hasScanResults_ = count >= 0;
     const int capacity = sizeof(scanSsids_) / sizeof(*scanSsids_);
     for (bool saved : {true, false}) {
         for (int i = 0; i < count && scanCount_ < capacity; ++i) {
@@ -103,8 +164,6 @@ bool WifiStation::startScan() {
         }
     }
     WiFi.scanDelete();
-    scanning_ = false;
-    return count >= 0;
 }
 
 String WifiStation::networkSsid(int index) const {
@@ -124,15 +183,20 @@ bool WifiStation::networkOpen(int index) const {
 }
 
 bool WifiStation::connectNew(const String& ssid, const String& password) {
-    if (ssid.isEmpty() || ssid.length() > 32 || password.length() > PasswordLimit ||
-        !connect(ssid, password)) return false;
+    if (ssid.isEmpty() || ssid.length() > 32 || password.length() > PasswordLimit) return false;
+    cancelScan();
+    finishKnown();
+    if (!connect(ssid, password)) return false;
     pendingSave_ = {ssid, password};
     return true;
 }
 
 bool WifiStation::connectSaved(const String& ssid) {
     const int slot = ssid.isEmpty() ? -1 : savedSlot(ssid);
-    return slot >= 0 && connect(saved_[slot].ssid, saved_[slot].password);
+    if (slot < 0) return false;
+    cancelScan();
+    finishKnown();
+    return connect(saved_[slot].ssid, saved_[slot].password);
 }
 
 void WifiStation::savedNetworks(std::vector<String>& ssids) const {
@@ -154,7 +218,7 @@ void WifiStation::saveNetwork(const String& ssid, const String& password) {
 bool WifiStation::provision(const String& ssid, const String& password) {
     if (!ssid.length() || ssid.length() > 32 || password.length() > 63) return false;
     saveNetwork(ssid, password);
-    return connect(ssid, password);
+    return connectSaved(ssid);
 }
 
 bool WifiStation::forget(const String& ssid) {
@@ -164,6 +228,7 @@ bool WifiStation::forget(const String& ssid) {
     saved_[slot] = {};
     if (preferences_.getString("last", "") == ssid) preferences_.remove("last");
     if ((connected() && WiFi.SSID() == ssid) || (connecting_ && connectingSsid_ == ssid)) {
+        finishKnown();
         connecting_ = false;
         connectingSsid_.clear();
         WiFi.disconnect(false, false);
