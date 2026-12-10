@@ -28,6 +28,8 @@ public:
     bool connectSaved(const String& ssid);
     bool connectNew(const String& ssid, const String& password);
     void savedNetworks(std::vector<String>& ssids) const;
+    const String& preferredNetwork() const { return preferredSsid_; }
+    bool setPreferredNetwork(const String& ssid);
     bool provision(const String& ssid, const String& password);
     bool forget(const String& ssid);
 
@@ -36,6 +38,7 @@ private:
     struct SavedNetwork { String ssid; String password; };
     Preferences preferences_;
     SavedNetwork saved_[SlotCount];
+    String preferredSsid_;
     String scanSsids_[20];
     int scanRssis_[20]{};
     bool scanOpen_[20]{};

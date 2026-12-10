@@ -7,6 +7,8 @@ namespace { constexpr uint32_t ConnectTimeoutMs = 15000; }
 void WifiStation::begin() {
     preferences_.begin("wifi", false);
     load();
+    preferredSsid_ = preferences_.getString("preferred", "");
+    if (savedSlot(preferredSsid_) < 0) preferredSsid_.clear();
     WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
 }
@@ -21,10 +23,11 @@ bool WifiStation::connectKnown() {
     hasScanResults_ = false;
     tryingKnown_ = true;
     WiFi.setAutoReconnect(false);
-    const int recent = savedSlot(preferences_.getString("last", ""));
-    if (recent >= 0) {
+    int first = savedSlot(preferredSsid_);
+    if (first < 0) first = savedSlot(preferences_.getString("last", ""));
+    if (first >= 0) {
         cancelScan();
-        if (tryKnown(recent)) return true;
+        if (tryKnown(first)) return true;
     }
     if (scan()) return true;
     finishKnown();
@@ -203,11 +206,23 @@ void WifiStation::savedNetworks(std::vector<String>& ssids) const {
     for (const auto& network : saved_) if (network.ssid.length()) ssids.push_back(network.ssid);
 }
 
+bool WifiStation::setPreferredNetwork(const String& ssid) {
+    if (ssid == preferredSsid_) return true;
+    if (ssid.isEmpty()) {
+        if (!preferences_.remove("preferred")) return false;
+    } else if (savedSlot(ssid) < 0 || preferences_.putString("preferred", ssid) != ssid.length()) {
+        return false;
+    }
+    preferredSsid_ = ssid;
+    return true;
+}
+
 void WifiStation::saveNetwork(const String& ssid, const String& password) {
     int slot = savedSlot(ssid);
     if (slot < 0) {
         for (unsigned i = 0; i < SlotCount; ++i) if (!saved_[i].ssid.length()) { slot = int(i); break; }
-        if (slot < 0) slot = 0;
+        // Saving a new network must not evict the explicitly preferred one.
+        if (slot < 0) slot = saved_[0].ssid == preferredSsid_ ? 1 : 0;
     }
     saved_[slot].ssid = ssid;
     saved_[slot].password = password;
@@ -226,11 +241,16 @@ bool WifiStation::forget(const String& ssid) {
     if (slot < 0 || !preferences_.remove((String("s") + slot).c_str())) return false;
     preferences_.remove((String("p") + slot).c_str());
     saved_[slot] = {};
+    if (preferredSsid_ == ssid) {
+        preferences_.remove("preferred");
+        preferredSsid_.clear();
+    }
     if (preferences_.getString("last", "") == ssid) preferences_.remove("last");
     if ((connected() && WiFi.SSID() == ssid) || (connecting_ && connectingSsid_ == ssid)) {
         finishKnown();
         connecting_ = false;
         connectingSsid_.clear();
+        pendingSave_ = {};
         WiFi.disconnect(false, false);
     }
     return true;

@@ -50,12 +50,12 @@ enum class Page { Home, Books, Reader, Menu, Chapters, Settings, Fonts, Transfer
                   Gallery, Image, ImageMenu, Recordings, PreRecorder, Recent, Favorites, Authors, AuthorBooks, Covers,
                   Wallpapers, WallpaperPreview, About, Feedback, WeReadLogin, WeReadShelf, WeReadCache, WeReadLoading, WeReadDetail, WeReadIntro, WeReadRange, WeReadProgress, WeReadShelfMenu,
                   FanqieShelf, FanqieCatalog, FanqieLogin, FanqieLoading, FanqieDownload, FanqieRange,
-                  ReadingModes, FanqieCache, FanqieCachedCatalog, FanqieProgress, FanqieShelfMenu };
+                  ReadingModes, FanqieCache, FanqieCachedCatalog, FanqieProgress, FanqieShelfMenu, SavedWifi };
 enum class Dialog {
     None, PowerOff, Setting, Font, PageNumber, Percent, RecorderMenu, RecordingInfo,
     DeleteRecording, DeleteWeReadCache, Wallpaper, Favorite, Remote, DeleteImage, WeReadLogout,
     LocalBookMenu, DeleteLocalBook, WeReadLocalMenu, WifiMethod, WifiPassword, FanqieNumber,
-    FanqieLocalMenu, DeleteFanqieCache
+    FanqieLocalMenu, DeleteFanqieCache, SavedWifiMenu, ForgetWifi
 };
 enum class WeReadJob { Details, Download, Compare, Upload, Shelf, DownloadCatalog, OpenShelf, Covers, Pending, Apply };
 enum class WeReadShelfAction { OpenOrDownload, Details, Refresh, Cache, Login, Delete };
@@ -139,6 +139,8 @@ Page readingModesReturn = Page::Home;
 unsigned readingModesReturnFocus = 0;
 bool waitingForWeRead = false;
 unsigned wifiMethod = 0;
+std::vector<String> savedWifiNames;
+String savedWifiTarget;
 String wifiPassword;
 unsigned wifiKey = 0;
 unsigned wifiKeyLayout = 0;
@@ -617,6 +619,12 @@ void scanWifiChoices() {
     phone.start(180000);
     if (!wifiStation.startScan()) message = "无法扫描 Wi-Fi";
     dirty = true;
+}
+
+void openSavedWifi(unsigned focus = 0) {
+    savedWifiNames.clear();
+    wifiStation.savedNetworks(savedWifiNames);
+    enter(Page::SavedWifi, savedWifiNames.empty() ? 0 : min(focus, unsigned(savedWifiNames.size() - 1)));
 }
 
 void showWifiChoicesAfterFailure() {
@@ -1385,6 +1393,7 @@ unsigned listCount() {
             (tab == 1 ? std::size(AppActions) : settingsGroupCount);
         case Page::ReadingModes: return std::size(ReadingModeNames);
         case Page::Wifi: return wifiStation.networkCount() + 1;
+        case Page::SavedWifi: return savedWifiNames.size();
         case Page::Books: return entries.size() + (location == "/Books" ? ShelfActionCount + 1 :
             (location == "/WeRead" ? 1 : 0));
         case Page::WeReadShelf: return weread.books().size();
@@ -1413,7 +1422,7 @@ unsigned listCount() {
         case Page::Recent: return entries.size();
         case Page::Recordings: return entries.size() + 1;
         case Page::PreRecorder: return sizeof(PreRollDurations) / sizeof(*PreRollDurations);
-        case Page::Settings: return options.size() + (powerSettings() ? 2 : (location == "阅读" || location == "连接"));
+        case Page::Settings: return options.size() + (powerSettings() || location == "连接" ? 2 : (location == "阅读"));
         case Page::Wallpapers: return entries.size() + 1;
         case Page::Fonts: return entries.size() + 1;
         case Page::Menu: return 7 + unsigned(reader.canReturnFromJump()) + unsigned(readingMode != ReadingMode::Local);
@@ -1461,6 +1470,9 @@ String entry(unsigned index) {
             if (index == wifiStation.networkCount()) return "重新扫描 Wi-Fi";
             return String(wifiStation.networkSaved(index) ? "已保存  " : "新网络  ") +
                 wifiStation.networkSsid(index) + "  " + String(wifiStation.networkRssi(index)) + " dBm";
+        case Page::SavedWifi:
+            return savedWifiNames[index] == wifiStation.preferredNetwork() ?
+                String("优先  ") + savedWifiNames[index] : savedWifiNames[index];
         case Page::FanqieShelf: return fanqie.shelf()[index].title;
         case Page::FanqieShelfMenu:
             if (!fanqie.shelf().empty()) {
@@ -1505,7 +1517,8 @@ String entry(unsigned index) {
         case Page::Settings:
             if (index >= options.size()) {
                 if (powerSettings()) return WallpaperSettings[index - options.size()];
-                return location == "连接" ? "配对翻页器" : "选择字体";
+                if (location == "连接") return index == options.size() ? "配对翻页器" : "已保存的 Wi-Fi";
+                return "选择字体";
             }
             return String(options[index]->label) + "  " +
             options[index]->options[settings.get(options[index]->key)];
@@ -1832,11 +1845,17 @@ void drawDialog() {
     String value;
     bool adjustable = false;
     switch (dialog) {
-        case Dialog::WifiMethod: {
-            const char* actions[] = {wifiStation.networkOpen(selection) ? "设备直接连接" : "设备输入密码", "手机 App 配网"};
+        case Dialog::WifiMethod:
+        case Dialog::SavedWifiMenu: {
+            const bool saved = dialog == Dialog::SavedWifiMenu;
+            const char* actions[] = {
+                saved ? (savedWifiTarget == wifiStation.preferredNetwork() ? "取消优先连接" : "设为优先连接") :
+                    (wifiStation.networkOpen(selection) ? "设备直接连接" : "设备输入密码"),
+                saved ? "删除此网络" : "手机 App 配网"
+            };
             screen.box(x, y, width, height);
             screen.box(x + 2, y + 2, width - 4, height - 4, 1);
-            screen.bookLabel(x + 25, y + 23, wifiStation.networkSsid(selection), 26, width - 50, true);
+            screen.bookLabel(x + 25, y + 23, saved ? savedWifiTarget : wifiStation.networkSsid(selection), 26, width - 50, true);
             for (unsigned i = 0; i < 2; ++i) {
                 const int rowY = y + 77 + 43 * i;
                 if (i == wifiMethod) screen.box(x + 25, rowY, 4, 28);
@@ -1924,6 +1943,11 @@ void drawDialog() {
         case Dialog::DeleteLocalBook:
             heading = "删除图书？";
             value = filename(localBookTarget);
+            apply = "删除";
+            break;
+        case Dialog::ForgetWifi:
+            heading = "删除已保存的 Wi-Fi？";
+            value = savedWifiTarget;
             apply = "删除";
             break;
         case Dialog::DeleteWeReadCache:
@@ -2084,6 +2108,16 @@ void render(bool fullRefresh = false) {
             screen.label(38, 151, "选择新网络后，可在设备上或用手机配网。", 17, 492);
             list(190);
             hints("返回", "连接", "上一项", "下一项");
+            break;
+        case Page::SavedWifi:
+            title("已保存的 Wi-Fi");
+            if (savedWifiNames.empty()) screen.label(38, 132, "暂无已保存的 Wi-Fi", 25);
+            else {
+                screen.label(38, 119, wifiStation.preferredNetwork().isEmpty() ?
+                    "自动连接：上次成功连接的网络优先" : "自动连接：标记为「优先」的网络优先", 20, 492);
+                list(159);
+            }
+            hints("返回", savedWifiNames.empty() ? "" : "管理", "上一项", "下一项");
             break;
         case Page::FanqieShelfMenu:
             title("番茄书架菜单");
@@ -3230,6 +3264,10 @@ void restoreLockedPage() {
             }
             break;
         }
+        case Page::SavedWifi:
+            chooseGroup("连接", Page::Home);
+            openSavedWifi(focus);
+            break;
         case Page::Settings:
         case Page::Fonts: {
             const auto returnPage = lockedPage.settingsReturn;
@@ -3348,6 +3386,9 @@ void previous() {
         case Page::Settings:
             if (returnFromSettings == Page::Menu) location = "阅读菜单";
             enter(returnFromSettings, returnFromSettings == Page::Home ? homeSelection : 0);
+            break;
+        case Page::SavedWifi:
+            enter(Page::Settings, options.size() + 1);
             break;
         case Page::Fonts:
             location = "阅读";
@@ -3815,6 +3856,13 @@ void confirm() {
             recordingTarget = !recorder.recording() && selection ? entries[selection - 1] : String();
             showDialog(Dialog::RecorderMenu);
             break;
+        case Page::SavedWifi:
+            if (selection < savedWifiNames.size()) {
+                savedWifiTarget = savedWifiNames[selection];
+                wifiMethod = 0;
+                showDialog(Dialog::SavedWifiMenu);
+            }
+            break;
         case Page::Wifi:
             if (selection == wifiStation.networkCount()) {
                 scanWifiChoices();
@@ -3883,8 +3931,10 @@ void confirm() {
                     mountCard();
                     location = WallpaperSettings[selection - options.size()];
                     openWallpapers();
-                } else if (location == "连接") showDialog(Dialog::Remote);
-                else {
+                } else if (location == "连接") {
+                    if (selection == options.size()) showDialog(Dialog::Remote);
+                    else openSavedWifi();
+                } else {
                     mountCard();
                     scan("/Fonts", Page::Fonts);
                     location = "选择字体";
@@ -4059,6 +4109,20 @@ void applyDialog() {
             }
             break;
         case Dialog::WifiPassword: break;
+        case Dialog::SavedWifiMenu:
+            if (wifiMethod == 1) showDialog(Dialog::ForgetWifi);
+            else {
+                const bool clear = savedWifiTarget == wifiStation.preferredNetwork();
+                const bool saved = wifiStation.setPreferredNetwork(clear ? String() : savedWifiTarget);
+                message = saved ? (clear ? "已恢复按最近连接优先" : "已设为优先连接") : "保存失败";
+            }
+            break;
+        case Dialog::ForgetWifi: {
+            const bool deleted = wifiStation.forget(savedWifiTarget);
+            openSavedWifi(selection);
+            message = deleted ? "已删除此网络" : "删除失败";
+            break;
+        }
         case Dialog::PowerOff: powerOff(); break;
         case Dialog::Setting: {
             if (!settings.set(*editing, settingDraft)) {
@@ -4309,7 +4373,7 @@ void handle(const Event& event) {
             dirty = true;
         }
         else if (event.key == Key::Two) applyDialog();
-        else if (dialog == Dialog::WifiMethod) {
+        else if (dialog == Dialog::WifiMethod || dialog == Dialog::SavedWifiMenu) {
             wifiMethod = 1 - wifiMethod;
             dirty = true;
         }
