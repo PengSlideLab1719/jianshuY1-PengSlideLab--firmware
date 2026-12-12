@@ -9,6 +9,7 @@ public:
         : probe_(screen, settings, sd), settings_(settings), sd_(sd), client_(client) {}
     void bind(const String& path);
     void invalidate() { bound_ = false; probe_.close(); }
+    void release();
     bool tick(const Reader& current);
     fqpages::Place place(const Reader& reader) const;
     bool target(unsigned page, String& path, unsigned& local) const;
@@ -26,5 +27,5 @@ private:
     unsigned revision_ = 0, layoutRevision_ = 0, measured_ = 0, unsaved_ = 0;
     size_t selected_ = 0, next_ = 0;
     fqpages::Index index_;
-    std::vector<Cached> cached_;
+    OnlineCatalogRows<Cached> cached_;
 };

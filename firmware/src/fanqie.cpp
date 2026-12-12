@@ -126,7 +126,7 @@ bool walkChapters(Fill fill, bool online, int& code, Add add) {
         if (deserializeJson(item, raw.c_str(), raw.size(), DeserializationOption::Filter(filter))) return false;
         String id = bookId(item["itemId"]);
         const char* title = item["title"] | "";
-        return !id.length() || !*title || add(FanqieChapter{std::move(id), title, item["isChapterLock"] | false,
+        return !id.length() || !*title || add(FanqieChapter{id.c_str(), title, item["isChapterLock"] | false,
             item["realChapterOrder"].as<unsigned>(), item["newArrival"] | false});
     }, code);
 }
@@ -393,7 +393,7 @@ bool FanqieClient::deleteDownload(const FanqieBook& book) {
     return removed && storage_->rmdir(path);
 }
 
-bool FanqieClient::storedCatalog(const FanqieBook& book, std::vector<FanqieChapter>& rows) const {
+bool FanqieClient::storedCatalog(const FanqieBook& book, FanqieCatalog& rows) const {
     rows.clear();
     return readCache(*storage_, catalogPath(book), [&](FanqieChapter ch){rows.push_back(std::move(ch)); return true;},
         [&]{rows.clear();}) && !rows.empty();
@@ -402,27 +402,47 @@ bool FanqieClient::storedCatalog(const FanqieBook& book, std::vector<FanqieChapt
 bool FanqieClient::readCatalog(const FanqieBook& book, bool offline) {
     chaptersBookId_ = book.id;
     chaptersOffline_ = offline;
+    catalogRevision_ = bookRevision();
     return offline ? downloadedCatalog(book, chapters_) : storedCatalog(book, chapters_);
 }
 
-bool FanqieClient::downloadedCatalog(const FanqieBook& book, std::vector<FanqieChapter>& rows) const {
-    storedCatalog(book, rows);
-    std::vector<String> ids;
+bool FanqieClient::ensureCatalog(const FanqieBook& book, bool offline) {
+    if (chaptersBookId_ == book.id && chaptersOffline_ == offline && !chapters_.empty() &&
+        (!offline || catalogRevision_ == bookRevision())) return true;
+    return readCatalog(book, offline);
+}
+
+unsigned FanqieClient::releaseCatalog() {
+    if (!chapters_.capacity()) return 0;
+    const unsigned count = chapters_.size();
+    chaptersBookId_.clear();
+    FanqieCatalog{}.swap(chapters_);
+    return count;
+}
+
+bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows) const {
+    rows.clear();
+    OnlineCatalogRows<OnlineCatalogText> ids;
     auto dir = storage_->open(bookDir(book));
     for (auto file = dir.openNextFile(); file; file = dir.openNextFile()) {
         if (!cachedText(file)) continue;
         const String name = file.name();
         String id = name.substring(0, name.length() - 4);
-        if (validBookId(id)) ids.push_back(std::move(id));
+        if (validBookId(id)) ids.emplace_back(id.c_str());
     }
+    dir.close();
+    if (ids.empty()) return false;
     std::sort(ids.begin(), ids.end());
-    std::vector<bool> listed(ids.size());
-    rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const auto& chapter) {
+    OnlineCatalogRows<bool> listed(ids.size());
+    // Keep only downloaded rows as the SD catalog streams past us.
+    readCache(*storage_, catalogPath(book), [&](FanqieChapter chapter) {
         const auto it = std::lower_bound(ids.begin(), ids.end(), chapter.id);
-        if (it == ids.end() || *it != chapter.id) return true;
-        listed[it - ids.begin()] = true;
-        return false;
-    }), rows.end());
+        if (it != ids.end() && *it == chapter.id) {
+            listed[it - ids.begin()] = true;
+            rows.push_back(std::move(chapter));
+        }
+        return true;
+    }, [&] { rows.clear(); std::fill(listed.begin(), listed.end(), false); });
     // Saved chapters remain readable even without a matching directory entry.
     for (size_t i = 0; i < ids.size(); ++i) {
         if (listed[i]) continue;
@@ -430,16 +450,16 @@ bool FanqieClient::downloadedCatalog(const FanqieBook& book, std::vector<FanqieC
         auto file = storage_->open(chapterPath(book, chapter));
         if (!file) continue;
         const String title = file.readStringUntil('\n');
-        if (title.length()) chapter.title = title;
+        if (title.length()) chapter.title = title.c_str();
         rows.push_back(std::move(chapter));
     }
     return !rows.empty();
 }
 
 bool FanqieClient::adjacent(const FanqieBook& book, const String& current, int direction, bool offline, FanqieChapter& target) {
-    if (chaptersBookId_ != book.id || chaptersOffline_ != offline || chapters_.empty()) readCatalog(book, offline);
+    ensureCatalog(book, offline);
     const auto findCurrent = [&] {
-        return std::find_if(chapters_.begin(), chapters_.end(), [&](const auto& chapter) { return chapter.id == current; });
+        return std::find_if(chapters_.begin(), chapters_.end(), [&](const auto& chapter) { return chapter.id == current.c_str(); });
     };
     auto it = findCurrent();
     if (it == chapters_.end() && !offline) {
@@ -569,27 +589,29 @@ bool FanqieClient::locateProgress(const FanqieBook& book, const fqprogress::Posi
         FanqieChapter ch{id.c_str(), ""};
         auto f = storage_->open(chapterPath(book, ch));
         if (!f || !f.size()) return {};
-        ch.title = f.readStringUntil('\n'); ch.title.trim();
+        String title = f.readStringUntil('\n'); title.trim(); ch.title = title.c_str();
         return ch;
     };
     local = fromFile(device.chapter);
     remote = cloud.chapter == device.chapter ? local : fromFile(cloud.chapter);
-    const auto match = [&](const std::vector<FanqieChapter>& rows) {
-        for (const auto& ch : rows) {
-            if (ch.id == device.chapter.c_str()) local = ch;
-            if (ch.id == cloud.chapter.c_str()) remote = ch;
-        }
+    const auto savedLocal = local, savedRemote = remote;
+    auto match = [&](const FanqieChapter& ch) {
+        if (ch.id == device.chapter.c_str()) local = ch;
+        if (ch.id == cloud.chapter.c_str()) remote = ch;
+        return true;
     };
-    std::vector<FanqieChapter> rows;
-    const bool hasDirectory = storedCatalog(book, rows);
-    match(rows);
-    if (!hasDirectory || (!cloud.chapter.empty() && !remote.id.length())) {
-        rows.clear();
-        if (fetchCatalog(book, &rows)) match(rows); // use the fetched list directly
+    bool sawRow = false;
+    const bool hasDirectory = readCache(*storage_, catalogPath(book), [&](const FanqieChapter& ch) {
+        sawRow = true;
+        return match(ch);
+    }, [&] { local = savedLocal; remote = savedRemote; sawRow = false; }) && sawRow;
+    if (!hasDirectory || (!cloud.chapter.empty() && remote.id.empty())) {
+        FanqieCatalog rows;
+        if (fetchCatalog(book, &rows)) for (const auto& ch : rows) match(ch);
     }
     Serial.printf("Y1 FQ compare catalog=%d local=%d remote=%d cloudRecord=%d\n", hasDirectory,
-                  !local.id.isEmpty(), !remote.id.isEmpty(), !cloud.chapter.empty());
-    if (local.id.isEmpty()) { error_ = "本机章节未下载"; return false; }
+                  !local.id.empty(), !remote.id.empty(), !cloud.chapter.empty());
+    if (local.id.empty()) { error_ = "本机章节未下载"; return false; }
     return true;
 }
 
@@ -664,10 +686,11 @@ bool FanqieClient::uploadProgress(const String& book, const fqprogress::Position
     return false;
 }
 
-bool FanqieClient::fetchCatalog(const FanqieBook& book, std::vector<FanqieChapter>* lookup) {
+bool FanqieClient::fetchCatalog(const FanqieBook& book, FanqieCatalog* lookup) {
     const auto trace = [](const char* stage, size_t count) {
-        Serial.printf("Y1 FQ catalog %s rows=%u heap=%u psram=%u largest_psram=%u\n", stage,
-            unsigned(count), unsigned(ESP.getFreeHeap()), unsigned(ESP.getFreePsram()), unsigned(ESP.getMaxAllocPsram()));
+        Serial.printf("Y1 FQ catalog %s rows=%u internal=%u largest=%u psram=%u\n", stage,
+            unsigned(count), unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+            unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)), unsigned(ESP.getFreePsram()));
     };
     trace("start", 0);
     const String path = catalogPath(book);
@@ -675,7 +698,7 @@ bool FanqieClient::fetchCatalog(const FanqieBook& book, std::vector<FanqieChapte
     readCache(*storage_, path, [&](const FanqieChapter& ch){previous.note(strtoull(ch.id.c_str(), nullptr, 10), ch.newArrival); return true;},
         [&]{previous = {};});
     previous.finish();
-    std::vector<FanqieChapter> list;
+    FanqieCatalog list;
     int http=-1, code=-1; bool parsed=false;
     auto parse = [&](auto fill){
         return walkChapters(fill, true, code, [&](FanqieChapter ch){
@@ -714,7 +737,7 @@ bool FanqieClient::fetchCatalog(const FanqieBook& book, std::vector<FanqieChapte
     for (auto& chapter : list) {
         if (!written) break;
         chapter.newArrival = previous.pending(strtoull(chapter.id.c_str(), nullptr, 10)) && cached(book, chapter) == Cache::Missing;
-        doc.clear(); doc["itemId"] = chapter.id; doc["title"] = chapter.title; doc["isChapterLock"] = chapter.locked;
+        doc.clear(); doc["itemId"] = chapter.id.c_str(); doc["title"] = chapter.title.c_str(); doc["isChapterLock"] = chapter.locked;
         if (chapter.order) doc["realChapterOrder"] = chapter.order;
         if (chapter.newArrival) doc["newArrival"] = true;
         written = writer.append(doc);
@@ -735,7 +758,7 @@ bool FanqieClient::fetchCatalog(const FanqieBook& book, std::vector<FanqieChapte
 }
 
 String FanqieClient::chapterPath(const FanqieBook& book, const FanqieChapter& chapter) {
-    return bookDir(book) + '/' + chapter.id + ".txt";
+    return bookDir(book) + '/' + chapter.id.c_str() + ".txt";
 }
 
 FanqieClient::Cache FanqieClient::cached(const FanqieBook& book, const FanqieChapter& chapter) const {
@@ -753,7 +776,7 @@ FanqieClient::Download FanqieClient::download(const FanqieBook& book, const Fanq
     if (cache == Cache::Body) return Download::Body;
     const String path = chapterPath(book, chapter);
     std::string html;
-    if (!fqapp::fetchChapter(*preferences_, book.id, chapter.id, html, error_)) return Download::Failed;
+    if (!fqapp::fetchChapter(*preferences_, book.id, chapter.id.c_str(), html, error_)) return Download::Failed;
     if (cancelled()) return Download::Cancelled;
     std::string text;
     if (parseFanqieAppContent(html.c_str(), text) != FanqieTextResult::Ok) {
@@ -762,7 +785,7 @@ FanqieClient::Download FanqieClient::download(const FanqieBook& book, const Fanq
         error_ = "番茄返回的章节格式暂不支持";
         return Download::Failed;
     }
-    const String title = chapter.title;
+    const String title = chapter.title.c_str();
     text.insert(0, (title + "\n\n").c_str());
     storage_->mkdir(bookDir(book));
     if (!saveFile(path, text.data(), text.size())) return Download::Failed;

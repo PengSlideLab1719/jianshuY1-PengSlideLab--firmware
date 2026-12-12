@@ -258,6 +258,7 @@ bool flashOk = false;
 bool dirty = true;
 uint32_t lastInput = 0;
 PowerClicks powerClicks;
+bool manualLockRequested = false;
 uint32_t lockPollStarted = 0;
 uint32_t remotePairStarted = 0;
 String serialCommand;
@@ -437,6 +438,39 @@ void enter(Page target, unsigned focus = 0) {
     selection = focus;
     message = offlineShelf ? "在线书架需要 Wi-Fi" : "";
     dirty = true;
+}
+
+// Catalogs can also be used by the download workers. Retire them only on the
+// UI thread, after completed jobs have been handled and navigation has settled.
+void releaseUnusedOnlineCatalogs() {
+    const bool readerContext = page == Page::Reader || page == Page::Menu || page == Page::Chapters ||
+        ((page == Page::Settings || page == Page::Fonts) && returnFromSettings == Page::Menu);
+    const bool fanqieReading = readerContext && readingMode == ReadingMode::Fanqie;
+    const bool fanqieCatalog = page == Page::FanqieCatalog || page == Page::FanqieCachedCatalog ||
+        page == Page::FanqieRange || page == Page::FanqieDownload || page == Page::FanqieLoading ||
+        page == Page::FanqieLogin || page == Page::FanqieProgress || (page == Page::Wifi && waitingForFanqieWifi);
+    const bool wrCatalogInUse = (readerContext && readingMode == ReadingMode::WeRead) ||
+        page == Page::WeReadDetail || page == Page::WeReadIntro || page == Page::WeReadRange ||
+        page == Page::WeReadLoading || page == Page::WeReadProgress || page == Page::WeReadLogin ||
+        (page == Page::Wifi && waitingForWeRead);
+    unsigned fqRows = 0, wrRows = 0;
+    if (!fanqieJobActive && !fanqieReading && !fanqieCatalog) {
+        fqRows = fanqie.releaseCatalog();
+        fqPages.release();
+    }
+    if (!wereadJobActive && !wrCatalogInUse && (!wrCatalogBook.isEmpty() || wrReadingCatalog)) {
+        wrRows = wrCatalog->chapterIds.size();
+        if (wrReadingCatalog && wrReadingCatalog != wrCatalog) wrRows += wrReadingCatalog->chapterIds.size();
+        wrReadingCatalog.reset();
+        *wrCatalog = {};
+        wrCatalogBook.clear();
+        wrBound.clear();
+    }
+    if (fqRows || wrRows) {
+        constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        Serial.printf("Y1 catalogs released fq=%u wr=%u internal=%u largest=%u\n", fqRows, wrRows,
+            unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_largest_free_block(caps)));
+    }
 }
 
 void enterReaderWithFullRefresh() {
@@ -856,7 +890,7 @@ void bindWrChapter() {
     const String cid=wrBound.substring(sep+1,slash);
     if(weread.serialPath(wrReadingBook,cid)!=wrBound) return;
     const auto& ids=wrReadingCatalog->chapterIds;
-    const auto it=std::find(ids.begin(),ids.end(),cid);
+    const auto it=std::find(ids.begin(),ids.end(),cid.c_str());
     if(it!=ids.end()) wrIndex=it-ids.begin();
     weread.rememberSerial(wrBound);
 }
@@ -887,12 +921,12 @@ void wrNeighbor(int direction,bool turn) {
         if(turn && wrSource==wrBound && wrDirection==direction) wrAdvance=true;
         else if(turn && direction!=wrDirection) {
             wrAdvance=false;
-            const String other=weread.serialPath(wrReadingBook,wrReadingCatalog->chapterIds[next]);
+            const String other=weread.serialPath(wrReadingBook,wrReadingCatalog->chapterIds[next].c_str());
             if(other.length() && SD.exists(WeReadClient::archivePath(SD,other))) wrOpenNeighbor(other,direction,next);
         }
         return;
     }
-    const String dest=weread.serialPath(wrReadingBook,wrReadingCatalog->chapterIds[next]);
+    const String dest=weread.serialPath(wrReadingBook,wrReadingCatalog->chapterIds[next].c_str());
     if(dest.length() && SD.exists(WeReadClient::archivePath(SD,dest))) {
         if(turn) wrOpenNeighbor(dest,direction,next); else wrChecked=wrBound;
         return;
@@ -996,7 +1030,7 @@ void restoreFanqieCatalog(const String& bookId, unsigned focus, bool offline = f
     const auto found = std::find_if(books.begin(), books.end(), [&](const auto& book) { return book.id == bookId; });
     fanqieBook = fanqie.bookById(bookId);
     if (found != books.end()) fanqieShelfFocus = (found - books.begin());
-    if (!fanqie.readCatalog(fanqieBook, offline)) {
+    if (!fanqie.ensureCatalog(fanqieBook, offline)) {
         if (offline) openFanqieCache(fanqieCacheFocus);
         else enter(Page::FanqieShelf, fanqieShelfFocus);
         message = "暂无可打开的章节";
@@ -1098,7 +1132,7 @@ void openFanqieReaderChapters() {
     if (!fanqie.readCatalog(fanqieBook, true)) { message = "暂无已下载章节"; dirty = true; return; }
     const String id = path.substring(path.lastIndexOf('/') + 1, path.length() - 4);
     const auto& chapters = fanqie.chapters();
-    auto it = std::find_if(chapters.begin(), chapters.end(), [&](const auto& c) { return c.id == id; });
+    auto it = std::find_if(chapters.begin(), chapters.end(), [&](const auto& c) { return c.id == id.c_str(); });
     location = "已下载章节";
     enter(Page::Chapters, it == chapters.end() ? 0 : unsigned(it - chapters.begin()));
 }
@@ -1583,9 +1617,9 @@ FanqieClient::Cache fanqieCatalogCache(unsigned index) {
     }
     auto& row = rows[index % rows.size()];
     const auto& chapter = fanqie.chapters()[index];
-    if (row.chapter != chapter.id) {
+    if (row.chapter != chapter.id.c_str()) {
         row.state = fanqie.cached(fanqieBook, chapter);
-        row.chapter = chapter.id;
+        row.chapter = chapter.id.c_str();
     }
     return row.state;
 }
@@ -1631,20 +1665,20 @@ String entry(unsigned index) {
             const auto& chapter = fanqie.chapters()[index];
             const auto cache = fanqieCatalogCache(index);
             if (page == Page::FanqieCachedCatalog)
-                return cache == FanqieClient::Cache::Preview ? String("试读已存  ") + chapter.title : chapter.title;
-            if (cache == FanqieClient::Cache::Body) return String("已下载  ") + chapter.title;
-            if (chapter.newArrival) return String("新章  ") + chapter.title;
-            return chapter.title;
+                return cache == FanqieClient::Cache::Preview ? String("试读已存  ") + chapter.title.c_str() : String(chapter.title.c_str());
+            if (cache == FanqieClient::Cache::Body) return String("已下载  ") + chapter.title.c_str();
+            if (chapter.newArrival) return String("新章  ") + chapter.title.c_str();
+            return chapter.title.c_str();
         }
         case Page::FanqieDownload:
             if (index == 0 || index == 1) {
                 const unsigned chapter = index ? fanqieLast : fanqieFirst;
-                return String(index ? "结束 " : "开始 ") + String(chapter + 1) + "  " + fanqie.chapters()[chapter].title;
+                return String(index ? "结束 " : "开始 ") + String(chapter + 1) + "  " + fanqie.chapters()[chapter].title.c_str();
             }
             if (index == 2) return "选择全书";
             return "下载 " + String(fanqieLast - fanqieFirst + 1) + " 章";
         case Page::FanqieRange:
-            return String(index + 1) + "  " + fanqie.chapters()[index].title;
+            return String(index + 1) + "  " + fanqie.chapters()[index].title.c_str();
         case Page::Settings:
             if (index >= options.size()) {
                 if (powerSettings()) return WallpaperSettings[index - options.size()];
@@ -1665,7 +1699,7 @@ String entry(unsigned index) {
             if (readingMode != ReadingMode::Local && index + 2 == listCount()) return "同步阅读进度";
             return menu[index];
         }
-        case Page::Chapters: return readingMode == ReadingMode::Fanqie ? fanqie.chapters()[index].title : reader.chapters()[index].name;
+        case Page::Chapters: return readingMode == ReadingMode::Fanqie ? String(fanqie.chapters()[index].title.c_str()) : reader.chapters()[index].name;
         case Page::Books:
             if (location == "/Books") {
                 if (index < ShelfActionCount) return ShelfActions[index];
@@ -1698,7 +1732,7 @@ String entry(unsigned index) {
                 default: return "下载所选章节";
             }
         case Page::WeReadRange:
-            return index ? String(index) + ". " + wrCatalog->chapterTitles[index-1] : String("批量下载");
+            return index ? String(index) + ". " + wrCatalog->chapterTitles[index-1].c_str() : String("批量下载");
         case Page::WeReadProgress:
             if (wereadCloudMapped && index == 0) return "使用微信进度";
             return index + 1 == listCount() ? "暂不同步" : "上传本机进度";
@@ -2310,8 +2344,8 @@ void render(bool fullRefresh = false) {
         case Page::FanqieProgress: {
             title("同步阅读进度");
             screen.bookLabel(38, 116, fanqieSyncBook.title, 24, screen.width() - 76, true);
-            screen.bookLabel(38, 164, "本机：" + fanqieLocal.title, 21, screen.width() - 76);
-            screen.bookLabel(38, 203, "云端：" + (fanqieRemote.id.length() ? fanqieRemote.title :
+            screen.bookLabel(38, 164, String("本机：") + fanqieLocal.title.c_str(), 21, screen.width() - 76);
+            screen.bookLabel(38, 203, "云端：" + (fanqieRemote.id.length() ? String(fanqieRemote.title.c_str()) :
                 String(fanqieCloud.chapter.empty() ? "暂无记录" : "章节不在本机目录")), 21, screen.width() - 76);
             if (fanqieDevice.samePlace(fanqieCloud)) screen.label(38, 245, "本机与云端位置一致", 21);
             else if (fanqieChapterOnly) screen.label(38, 245, "手机段落与本地正文无法对应", 19);
@@ -3962,7 +3996,7 @@ void confirm() {
             if (!selection) { wrDetailFromCatalog=true; enter(Page::WeReadDetail,6); break; }
             wrChapter=selection-1;
             if (wrChapter<wrCatalog->chapterIds.size()) {
-                const String cached=weread.serialPath(wereadSelectedBook,wrCatalog->chapterIds[wrChapter]);
+                const String cached=weread.serialPath(wereadSelectedBook,wrCatalog->chapterIds[wrChapter].c_str());
                 if (cached.length() && SD.exists(WeReadClient::archivePath(SD,cached))) openBook(cached,true,false);
                 else requestWeReadJob(WeReadJob::Chapter);
             }
@@ -4519,14 +4553,17 @@ void handle(const Event& event) {
         const auto action = event.held ? powerClicks.hold() : event.down ?
             powerClicks.press(event.sampledAt) : powerClicks.release(event.sampledAt);
         switch (action) {
-            case PowerClicks::Action::Lock: lock(); break;
+            case PowerClicks::Action::Lock: manualLockRequested = true; break;
             case PowerClicks::Action::Confirm: handle({Key::Two, false, false, 0}); break;
             case PowerClicks::Action::PowerOff: showDialog(Dialog::PowerOff); break;
             case PowerClicks::Action::None: break;
         }
         return;
     }
-    if (powerClicks.flush() == PowerClicks::Action::Lock) lock();
+    if (powerClicks.flush() == PowerClicks::Action::Lock) {
+        manualLockRequested = true;
+        return;
+    }
     const bool front = event.key == Key::Three || event.key == Key::Four;
     int direction = event.key == Key::Three || event.key == Key::Up ? -1 : 1;
     if (dialog != Dialog::None) {
@@ -4725,7 +4762,7 @@ void debug() {
         } else if (serialCommand == "fq-info" && cardOk && !fanqieJobActive) {
             const auto p=recentBook(ReadingMode::Fanqie); const auto book=fanqieBookForPath(p);
             if (book.id.length()) {
-                std::vector<FanqieChapter> rows; fanqie.storedCatalog(book,rows);
+                FanqieCatalog rows; fanqie.storedCatalog(book,rows);
                 Serial.printf("Y1 FQ recent=%s directory=%u\n",p.c_str(),unsigned(rows.size()));
             }
         } else if (serialCommand == "weread-qr") {
@@ -5047,7 +5084,7 @@ void loop() {
                         }
                         if(readerReturnPage==Page::WeReadRange) {
                             const auto& ids=wrCatalog->chapterIds;
-                            auto it=std::find(ids.begin(),ids.end(),wereadCloudPosition.chapterId);
+                            auto it=std::find(ids.begin(),ids.end(),wereadCloudPosition.chapterId.c_str());
                             if(it!=ids.end()) readerReturnFocus=1+(it-ids.begin());
                         }
                         weread.rememberSerial(wrCloudChapterPath);
@@ -5201,9 +5238,25 @@ void loop() {
     if (recorder.finished() && (dialog == Dialog::None || dialog == Dialog::RecorderMenu)) finishRecording();
     if (isWeReadOnlineShelf(page) && !wifiStation.connected()) enter(Page::WeReadShelf);
     Event event;
-    while (!locking && xQueueReceive(keys, &event, 0) == pdTRUE) handle(event);
-    if (powerClicks.expire(millis()) == PowerClicks::Action::Lock) lock();
-    if (locking) return;
+    while (!manualLockRequested && xQueueReceive(keys, &event, 0) == pdTRUE) handle(event);
+    if (powerClicks.expire(millis()) == PowerClicks::Action::Lock) manualLockRequested = true;
+    // Both lock triggers take the same path, before rendering or idling the panel.
+    const auto idle = LockMinutes[settings.get(Setting::Sleep)] * 60000;
+    const bool waitingForQr = (page == Page::WeReadLogin && weread.state() == WeReadClient::State::Login) ||
+        (page == Page::FanqieLogin && fanqieQrSize);
+    const bool automaticLockDue = idle && page != Page::Transfer && !firmwareCheckActive && !firmwareWaitingForWifi &&
+        !waitingForQr && !wereadJobActive && !fanqieJobActive && !fanqieCoverBusy && !recorder.recording() &&
+        !phone.transferring() && millis() - lastInput >= idle;
+    if (manualLockRequested || automaticLockDue) {
+        const bool sunlight = settings.get(Setting::Sunlight);
+        epd.setSunlightMode(sunlight);
+        Serial.printf("Y1 lock start trigger=%s page=%d sunlight=%u dirty=%u\n",
+                      manualLockRequested ? "manual" : "idle", int(page), unsigned(sunlight), unsigned(dirty));
+        manualLockRequested = false;
+        lock();
+        return;
+    }
+    releaseUnusedOnlineCatalogs();
     if (!cardInitialized && bootSdRetries && millis() - bootSdAttemptAt >= BootSdRetryDelayMs) {
         --bootSdRetries;
         Serial.printf("Y1 SD startup retry, remaining=%u\n", bootSdRetries);
@@ -5272,13 +5325,7 @@ void loop() {
         message = reason;
         dirty = true;
     }
-    const auto idle = LockMinutes[settings.get(Setting::Sleep)] * 60000;
-    const bool waitingForQr = (page == Page::WeReadLogin && weread.state() == WeReadClient::State::Login) ||
-        (page == Page::FanqieLogin && fanqieQrSize);
-    if (idle && page != Page::Transfer && !firmwareCheckActive && !firmwareWaitingForWifi && !waitingForQr && !wereadJobActive && !fanqieJobActive && !fanqieCoverBusy &&
-        !recorder.recording() && !phone.transferring() &&
-        millis() - lastInput >= idle) lock();
-    // Check the idle timer and queued keys before starting another decode slice.
+    // Give queued keys priority over the next decode slice.
     if (!locking && page == Page::Reader && dialog == Dialog::None && uxQueueMessagesWaiting(keys) == 0)
         reader.prepareMoreText();
     delay(phone.transferring() ? 2 : 20);

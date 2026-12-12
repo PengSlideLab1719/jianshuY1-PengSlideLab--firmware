@@ -1,4 +1,5 @@
 #pragma once
+#include "online_catalog_memory.h"
 
 #include <Arduino.h>
 #include <FS.h>
@@ -19,9 +20,9 @@ struct WeReadDetails {
     String introduction;
     bool sessionExpired = false;
     bool trialOnly = false;
-    std::vector<String> chapterIds;
-    std::vector<String> chapterTitles;
-    std::vector<bool> chapterPaid;
+    OnlineCatalogRows<OnlineCatalogText> chapterIds;
+    OnlineCatalogRows<OnlineCatalogText> chapterTitles;
+    OnlineCatalogRows<bool> chapterPaid;
 };
 
 struct WeReadPosition {

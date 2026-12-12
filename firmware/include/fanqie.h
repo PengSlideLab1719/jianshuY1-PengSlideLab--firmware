@@ -1,4 +1,5 @@
 #pragma once
+#include "online_catalog_memory.h"
 
 #include <Arduino.h>
 #include <FS.h>
@@ -17,12 +18,14 @@ struct FanqieBook {
 };
 
 struct FanqieChapter {
-    String id;
-    String title;
+    OnlineCatalogText id;
+    OnlineCatalogText title;
     bool locked = false;
     unsigned order = 0;
     bool newArrival = false;
 };
+
+using FanqieCatalog = OnlineCatalogRows<FanqieChapter>;
 
 class FanqieClient {
 public:
@@ -44,9 +47,11 @@ public:
     static String coverPath(const FanqieBook& book);
     bool adjacent(const FanqieBook& book, const String& current, int direction, bool offline, FanqieChapter& target);
     bool readCatalog(const FanqieBook& book, bool offline = false);
-    bool downloadedCatalog(const FanqieBook& book, std::vector<FanqieChapter>& rows) const;
-    bool storedCatalog(const FanqieBook& book, std::vector<FanqieChapter>& rows) const;
-    bool fetchCatalog(const FanqieBook& book, std::vector<FanqieChapter>* lookup = nullptr);
+    bool ensureCatalog(const FanqieBook& book, bool offline = false);
+    unsigned releaseCatalog();
+    bool downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows) const;
+    bool storedCatalog(const FanqieBook& book, FanqieCatalog& rows) const;
+    bool fetchCatalog(const FanqieBook& book, FanqieCatalog* lookup = nullptr);
     unsigned bookRevision() const { return bookRevision_.load(); }
     Cache cached(const FanqieBook& book, const FanqieChapter& chapter) const;
     Download download(const FanqieBook& book, const FanqieChapter& chapter);
@@ -72,7 +77,7 @@ public:
     std::vector<FanqieBook> cachedBooks(bool checkPreviews = false) const;
     bool deleteDownload(const FanqieBook& book);
     FanqieBook bookById(const String& id) const;
-    const std::vector<FanqieChapter>& chapters() const { return chapters_; }
+    const FanqieCatalog& chapters() const { return chapters_; }
     static String chapterPath(const FanqieBook& book, const FanqieChapter& chapter);
 
 private:
@@ -81,10 +86,11 @@ private:
     CookieJar loginCookies_;
     String session_, token_, qrUrl_, error_;
     std::vector<FanqieBook> shelf_;
-    std::vector<FanqieChapter> chapters_;
+    FanqieCatalog chapters_;
     String chaptersBookId_;
     std::atomic<unsigned> bookRevision_{0};
     bool chaptersOffline_ = false;
+    unsigned catalogRevision_ = 0;
     std::mutex coverMutex_;
     std::atomic<bool> cancelled_{false};
     std::atomic<unsigned> completed_{0}, pendingUpdates_{0};

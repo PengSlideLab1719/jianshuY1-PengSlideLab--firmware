@@ -49,7 +49,7 @@ private:
     void endData();
     void reset();
     bool ready(const char* phase, uint32_t timeoutMs, bool expectBusy = false);
-    bool powerOff(bool sleepPanel);
+    bool powerOff(bool sleepPanel, bool lockFrame = false);
 #ifdef Y1_LOCK_TRACE
     bool lockTrace_ = false;
     bool traceBusy(const char* phase, uint32_t timeoutMs);

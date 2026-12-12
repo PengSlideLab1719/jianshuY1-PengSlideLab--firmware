@@ -18,7 +18,7 @@ void FanqiePagination::bind(const String& path) {
         invalidate();
         root_ = root; revision_ = rev; layoutRevision_ = layoutRev; layout_ = signature();
         index_.rows.clear(); next_ = measured_ = unsaved_ = 0;
-        std::vector<FanqieChapter> downloaded;
+        FanqieCatalog downloaded;
         client_.downloadedCatalog({root.substring(8), {}, {}}, downloaded);
         index_.rows.reserve(downloaded.size());
         for (const auto& ch : downloaded) index_.rows.push_back({strtoull(ch.id.c_str(), nullptr, 10)});
@@ -35,6 +35,15 @@ void FanqiePagination::bind(const String& path) {
     const auto id = strtoull(path.c_str() + slash + 1, nullptr, 10);
     const auto& rows = index_.rows;
     selected_ = std::find_if(rows.begin(), rows.end(), [&](const auto& r){ return r.id == id; }) - rows.begin();
+}
+
+void FanqiePagination::release() {
+    if (!bound_ && !cached_.capacity() && !index_.rows.capacity()) return;
+    if (bound_ && unsaved_ && revision_ == client_.bookRevision() && layoutRevision_ == settings_.layoutChanges()) store();
+    invalidate();
+    decltype(index_.rows){}.swap(index_.rows);
+    decltype(cached_){}.swap(cached_);
+    next_ = selected_ = measured_ = unsaved_ = 0;
 }
 
 fqpages::Place FanqiePagination::place(const Reader& reader) const {

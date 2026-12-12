@@ -1273,8 +1273,8 @@ bool visitChapters(File& file, Visitor visit) {
 bool parseChapters(File& json, WeReadDetails& details) {
     if (!json) return false;
     bool ok=visitChapters(json, [&](const String& chapterId, const String& object) {
-        details.chapterIds.push_back(chapterId);
-        details.chapterTitles.push_back(stringField(object, "title"));
+        details.chapterIds.emplace_back(chapterId.c_str());
+        details.chapterTitles.emplace_back(stringField(object, "title").c_str());
         const int priceAt = fieldOffset(object, "price");
         const char* price = priceAt < 0 ? "0" : object.c_str() + priceAt;
         if (*price == '"') ++price;
@@ -1282,7 +1282,15 @@ bool parseChapters(File& json, WeReadDetails& details) {
         details.chapterPaid.push_back(boolField(object, "paid") || strtof(price, nullptr) != 0);
         return true;
     });
-    if(!ok){details.chapterIds.clear();details.chapterTitles.clear();details.chapterPaid.clear();}
+    if (!ok) {
+        decltype(details.chapterIds){}.swap(details.chapterIds);
+        decltype(details.chapterTitles){}.swap(details.chapterTitles);
+        decltype(details.chapterPaid){}.swap(details.chapterPaid);
+    } else if (!details.chapterIds.empty()) {
+        constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        Serial.printf("Y1 WR catalog rows=%u internal=%u largest=%u\n", unsigned(details.chapterIds.size()),
+            unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_largest_free_block(caps)));
+    }
     return ok && !details.chapterIds.empty();
 }
 
@@ -2423,7 +2431,7 @@ bool packageWeReadBook(fs::FS& sd, const String& stage, const String& ready, con
     // The bookshelf already shares one cover per book; do not duplicate it in each chapter.
     const String temporary = stage + "/chapter.xhtml";
     for (unsigned i = first; i <= last && !operation.cancelled(); ++i) {
-        const String chapter = xmlEscape(details.chapterTitles[i]);
+        const String chapter = xmlEscape(details.chapterTitles[i].c_str());
         const String label = previews[i - first] ? "试读 · " + chapter : chapter;
         const String id = "c" + String(i);
         const String name = id + ".xhtml";
@@ -2544,7 +2552,7 @@ bool WeReadClient::downloadBook(const WeReadBook& book, const WeReadDetails& det
     }
     if (!storage_->exists(root) && !storage_->mkdir(root)) { status_="无法创建章节目录"; return false; }
     for (unsigned i=first;i<=last && !cancelled();++i) {
-        String unit = serialPath(book,details.chapterIds[i]);
+        String unit = serialPath(book,details.chapterIds[i].c_str());
         if (unit.isEmpty()) return false;
         String flag = cacheFile(*storage_,unit,"complete");
         File f = flag.length() ? storage_->open(flag) : File();
@@ -2609,7 +2617,7 @@ bool WeReadClient::downloadUnit(const WeReadBook& book,const WeReadDetails& deta
             const String xhtml = prefix + ".xhtml";
             const String done = prefix + ".done";
             const bool paid = i < details.chapterPaid.size() && details.chapterPaid[i];
-            const String markerValue = "8:" + chapterIds[i];
+            const String markerValue = String("8:") + chapterIds[i].c_str();
             File marker = sd.open(done);
             const bool existing = marker && marker.readString() == markerValue &&
                 (nonEmptyFile(sd, xhtml) || (nonEmptyFile(sd, text) && sd.exists(text + ".anchors")));
@@ -2619,7 +2627,7 @@ bool WeReadClient::downloadUnit(const WeReadBook& book,const WeReadDetails& deta
                 Serial.printf("Y1 WeRead chapter %u/%u resumed\n", i - first + 1, last - first + 1);
                 continue;
             }
-            const String readerPath = String("/web/reader/") + encodedBook + "k" + encodeId(chapterIds[i]);
+            const String readerPath = String("/web/reader/") + encodedBook + "k" + encodeId(chapterIds[i].c_str());
             const String referer = String(Host) + readerPath;
             bool downloaded = false;
             bool plain = false;
@@ -2642,7 +2650,7 @@ bool WeReadClient::downloadUnit(const WeReadBook& book,const WeReadDetails& deta
                     }
                     if (psvts.isEmpty()) continue;
                 }
-                const String body = contentBody(book.bookId, chapterIds[i], psvts);
+                const String body = contentBody(book.bookId, chapterIds[i].c_str(), psvts);
                 bool expired = false;
                 bool retry = false;
                 plain = false;
@@ -2712,7 +2720,7 @@ bool WeReadClient::downloadUnit(const WeReadBook& book,const WeReadDetails& deta
             sd.remove(xhtml);
             sd.remove(text);
             unsigned chapterImageFailures = 0;
-            if (plain || preview || !saveChapterXhtml(sd, stage, "c" + String(i), decoded, details.chapterTitles[i], images,
+            if (plain || preview || !saveChapterXhtml(sd, stage, "c" + String(i), decoded, details.chapterTitles[i].c_str(), images,
                                          *this, chapterImageFailures)) {
                 if (cancelled()) return false;
                 chapterImageFailures = 0;
@@ -2769,10 +2777,10 @@ bool WeReadClient::downloadUnit(const WeReadBook& book,const WeReadDetails& deta
         if (!chapters || !range || !writeText(range, String(chapterIds.size()) + ' ' + String(last - first + 1)) ||
             !writeText(chapters, String(wholeBook.isEmpty() ? "chapters\n" : "whole\n"))) return false;
         for (unsigned i = first; i <= last; ++i) {
-            String title = details.chapterTitles[i];
+            String title = details.chapterTitles[i].c_str();
             title.replace('\n', ' ');
             title.replace('\t', ' ');
-            if (!writeText(chapters, chapterIds[i] + '\t' + String(i) + '\t' + title + '\n')) return false;
+            if (!writeText(chapters, String(chapterIds[i].c_str()) + '\t' + String(i) + '\t' + title + '\n')) return false;
         }
         return true;
     }();
