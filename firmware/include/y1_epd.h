@@ -6,7 +6,7 @@
 
 class Y1Epd {
 public:
-    enum class Refresh { Frame, Full, ReaderTurn, ReaderRedraw, ReaderFull, LockNotice, StandbyFull };
+    enum class Refresh { Frame, Full, ReaderTurn, ReaderRedraw, ReaderFull, LockNotice, StandbyFull, LockFull };
     using Frame = y1refresh::Frame;
     using Pixels = y1refresh::Pixels;
     static constexpr bool isReading(Refresh mode) {

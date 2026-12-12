@@ -35,6 +35,12 @@ public:
     bool image(const uint8_t* pixels, size_t size, bool grayscale = true);
     void readPortraitPixels(int x, int y, int width, int height, uint8_t* colors) const;
     void drawPortraitPixels(int x, int y, int width, int height, const uint8_t* colors);
+    bool refreshLockFrame() {
+        constexpr auto mode = Y1Epd::Refresh::LockFull;
+        if (panel_.refresh(mode, 0, Y1Epd::Frame::GrayImage, false, Y1Epd::Pixels::Gray)) return true;
+        return panel_.refresh(mode, 0, Y1Epd::Frame::Mono);
+    }
+
     bool refresh(Y1Epd::Refresh mode = Y1Epd::Refresh::Frame, unsigned fullRefreshPages = 0,
                  y1refresh::ReadingPage page = {}) {
         using Frame = Y1Epd::Frame;

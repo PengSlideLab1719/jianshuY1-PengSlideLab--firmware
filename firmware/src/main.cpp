@@ -2864,8 +2864,8 @@ void drawStandby(const char* path, const char* fallback, Standby state = Standby
     if (path && cardOk) image = SD.open(path);
     paintStandby(image, fallback, state, state == Standby::Off && path);
     if (showOpeningBook) openingBookNotice();
-    const auto refresh = clean ? Y1Epd::Refresh::StandbyFull : Y1Epd::Refresh::Full;
-    screen.refresh(refresh);
+    if (clean && state != Standby::Off) screen.refreshLockFrame();
+    else screen.refresh(clean ? Y1Epd::Refresh::StandbyFull : Y1Epd::Refresh::Full);
 }
 
 void waitForPowerRelease() {
@@ -3042,7 +3042,8 @@ void paintLock(const String& todo, const String& messages, bool showOpeningBook 
     }
     standbyHints(Standby::Lock);
     if (showOpeningBook) openingBookNotice();
-    screen.refresh(clean ? Y1Epd::Refresh::StandbyFull : Y1Epd::Refresh::Full);
+    if (clean) screen.refreshLockFrame();
+    else screen.refresh(Y1Epd::Refresh::Full);
 }
 
 void refreshLock() {

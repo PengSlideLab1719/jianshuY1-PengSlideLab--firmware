@@ -294,7 +294,8 @@ bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages, Frame format, bool 
     const bool reading = isReading(mode);
     const bool turnedPage = mode == Refresh::ReaderTurn;
     const bool systemUpdate = mode == Refresh::Frame;
-    const bool standby = mode == Refresh::StandbyFull;
+    const bool lockFrame = mode == Refresh::LockFull;
+    const bool standby = mode == Refresh::StandbyFull || lockFrame;
     const bool requestedFull = mode == Refresh::Full || mode == Refresh::ReaderFull || standby;
     const bool monoPath = y1refresh::monoPath(format);
     const bool mono = y1refresh::encodeMono(format, pixels);
@@ -355,9 +356,9 @@ bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages, Frame format, bool 
         return true;
     };
 
-    // System: target GC. Standby: white GC then target GC, keeping panel power
-    // between them. Reader: white GC then switch to DU for the target.
-    if ((whiteBefore && !push(y1refresh::Gc, plan.passes, true, rawImage)) ||
+    // Lock starts from a fresh controller, then keeps power between white GC and
+    // target GC. Shutdown retains its original standby path; reading ends in DU.
+    if ((whiteBefore && !push(y1refresh::Gc, plan.passes, true, lockFrame || rawImage)) ||
         !push(targetWaveform, targetPasses, false, rawImage && !whiteBefore)) {
         powerOff(false);
         displayedValid_ = initialized_ = false;
