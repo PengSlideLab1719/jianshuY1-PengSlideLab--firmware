@@ -1,3 +1,4 @@
+#include <memory>
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <esp_heap_caps.h>
@@ -57,7 +58,7 @@ enum class Dialog {
     LocalBookMenu, DeleteLocalBook, WeReadLocalMenu, WifiMethod, WifiPassword, FanqieNumber,
     FanqieLocalMenu, DeleteFanqieCache, SavedWifiMenu, ForgetWifi
 };
-enum class WeReadJob { Details, Download, Compare, Upload, Shelf, DownloadCatalog, OpenShelf, Covers, Pending, Apply };
+enum class WeReadJob { Details, Download, Compare, Upload, Shelf, DownloadCatalog, OpenShelf, Covers, Pending, Apply, Chapter, Neighbor };
 enum class WeReadShelfAction { OpenOrDownload, Details, Refresh, Cache, Login, Delete };
 enum class FanqieJob { Login, Poll, Shelf, Catalog, Chapter, DownloadRange, Updates, Compare, Upload, Apply, Neighbor };
 enum class Standby { Lock, Temporary, Off };
@@ -170,17 +171,24 @@ bool wereadJobActive = false;
 bool wereadJobSucceeded = false;
 WeReadJob wereadJob = WeReadJob::Details;
 WeReadBook wereadSelectedBook;
-WeReadDetails wereadDetails;
-String wereadJobPath;
+std::shared_ptr<WeReadDetails> wrCatalog = std::make_shared<WeReadDetails>();
+std::shared_ptr<WeReadDetails> wrReadingCatalog;
+String wrCatalogBook, wrBound, wrChecked, wrSource, wrNeighborResult;
+WeReadBook wrReadingBook;
+int wrIndex=-1, wrDirection=1;
+unsigned wrChapter=0, wrTarget=0;
+bool wrAdvance=false, wrFailed=false, wrImages=true;
+
+String wereadJobPath, wrCloudChapterPath;
 unsigned wereadShelfFocus = 0;
 unsigned wereadFirst = 0, wereadLast = 0;
-bool wereadDownloadFromShelf = false;
+bool wrDetailFromCatalog = false;
 unsigned wereadCompleted = 0;
 unsigned wereadPreviews = 0;
 bool wereadImages = true;
 bool wereadPickingLast = false;
 std::vector<String> wereadIntroLines;
-WeReadPosition wereadLocalPosition, wereadCloudPosition, wereadPreviousPosition;
+WeReadPosition wereadLocalPosition, wereadCloudPosition;
 uint32_t wereadDeviceOffset = 0, wereadCloudOffset = 0;
 unsigned wereadDevicePercent = 0;
 bool wereadCloudMapped = false;
@@ -394,6 +402,10 @@ void setActiveReadingMode(ReadingMode mode) {
 }
 
 void enter(Page target, unsigned focus = 0) {
+    if(page==Page::Reader && target!=Page::Reader) {
+        wrSource.clear();wrChecked.clear();wrAdvance=false;wrBound.clear();
+        if(wereadJobActive && wereadJob==WeReadJob::Neighbor) weread.cancelOperation();
+    }
     const bool offlineShelf = isWeReadOnlineShelf(target) && !wifiStation.connected();
     if (offlineShelf) {
         target = Page::Home;
@@ -477,6 +489,10 @@ String readPendingWeRead(const String& path, WeReadPosition& progress) {
 
 bool startWeReadJob(WeReadJob job) {
     if (wereadJobActive) return false;
+    if (job == WeReadJob::DownloadCatalog || job == WeReadJob::Details) {
+        wrReadingCatalog.reset(); wrBound.clear();
+        wrCatalog = std::make_shared<WeReadDetails>(); wrCatalogBook=wereadSelectedBook.bookId;
+    }
     weread.resetOperation();
     wereadJob = job;
     wereadCompleted = 0;
@@ -486,10 +502,16 @@ bool startWeReadJob(WeReadJob job) {
             switch (wereadJob) {
                 case WeReadJob::Details:
                 case WeReadJob::DownloadCatalog:
-                    wereadJobSucceeded = weread.loadDetails(wereadSelectedBook, wereadDetails);
+                    wereadJobSucceeded = weread.loadDetails(wereadSelectedBook, *wrCatalog);
+                    break;
+                case WeReadJob::Neighbor:
+                    wereadJobSucceeded=weread.downloadBook(wrReadingBook,*wrReadingCatalog,wrTarget,wrTarget,wrImages,wrNeighborResult);
+                    break;
+                case WeReadJob::Chapter:
+                    wereadJobSucceeded=weread.downloadBook(wereadSelectedBook,*wrCatalog,wrChapter,wrChapter,wereadImages,wereadJobPath);
                     break;
                 case WeReadJob::Download:
-                    wereadJobSucceeded = weread.downloadBook(wereadSelectedBook, wereadDetails, wereadFirst,
+                    wereadJobSucceeded = weread.downloadBook(wereadSelectedBook, *wrCatalog, wereadFirst,
                         wereadLast, wereadImages, wereadJobPath);
                     break;
                 case WeReadJob::Apply:
@@ -500,6 +522,14 @@ bool startWeReadJob(WeReadJob job) {
                     wereadJobSucceeded = weread.pullProgress(wereadJobPath, wereadCloudPosition);
                     wereadCloudMapped = wereadJobSucceeded &&
                         weread.locateProgress(wereadJobPath, wereadCloudPosition, wereadCloudOffset);
+                    wrCloudChapterPath.clear();
+                    if (!wereadCloudMapped && wereadJobSucceeded && wereadJobPath.indexOf(".serial/")>=0 && wereadCloudPosition.hasChapterOffset) {
+                        WeReadBook b; b.bookId=wereadJobPath.substring(wereadJobPath.lastIndexOf('/')+1,wereadJobPath.length()-5);
+                        const String dest=weread.serialPath(b,wereadCloudPosition.chapterId);
+                        if(dest.length() && dest!=wereadJobPath && SD.exists(WeReadClient::archivePath(SD,dest))) {
+                            wrCloudChapterPath=dest; wereadCloudMapped=true;
+                        }
+                    }
                     break;
                 case WeReadJob::Upload:
                     wereadJobSucceeded = weread.pushProgress(wereadJobPath, wereadDeviceOffset, wereadDevicePercent);
@@ -526,7 +556,7 @@ bool startWeReadJob(WeReadJob job) {
         return false;
     }
     wereadJobActive = true;
-    if (job != WeReadJob::Covers && job != WeReadJob::Pending) enter(Page::WeReadLoading);
+    if (job != WeReadJob::Covers && job != WeReadJob::Pending && job != WeReadJob::Neighbor) enter(Page::WeReadLoading);
     return true;
 }
 
@@ -556,7 +586,7 @@ void requestWeReadJob(WeReadJob job);
 void openBook(String book, bool rememberOrigin = true, bool compare = true, uint32_t position = UINT32_MAX);
 
 void showWeReadDetails(const WeReadBook& book) {
-    wereadSelectedBook = book;
+    wereadSelectedBook = book; wrDetailFromCatalog=false;
     requestWeReadJob(WeReadJob::Details);
 }
 
@@ -569,25 +599,21 @@ unsigned weReadShelfMenuOffset() {
     return selectedWeReadShelfBook() ? 0 : unsigned(WeReadShelfAction::Refresh);
 }
 
-void requestWeReadDownload(bool fromShelf) {
-    wereadDownloadFromShelf = fromShelf;
-    wereadJobPath = weread.cachedBook(wereadSelectedBook);
-    if (reader.ready() && reader.path() == wereadJobPath) reader.close();
-    wereadPreviousPosition = {};
-    for (const auto& entry : reader.history()) {
-        if (entry.path != wereadJobPath || !entry.offset) continue;
-        weread.localPosition(wereadJobPath, entry.offset, wereadPreviousPosition);
-        break;
+void requestWeReadDownload() {
+    // A batch may replace a preview or upgrade a text-only copy to include images.
+    if (reader.ready() && reader.path().startsWith("/WeRead/") && reader.path().endsWith("/"+wereadSelectedBook.bookId+".epub")) {
+        queueWeReadProgress(); reader.close();
     }
     requestWeReadJob(WeReadJob::Download);
 }
 
 bool canCancelWeReadDownload() {
-    return wereadJob == WeReadJob::Download || wereadJob == WeReadJob::DownloadCatalog;
+    return wereadJob == WeReadJob::Chapter || wereadJob == WeReadJob::Download || wereadJob == WeReadJob::DownloadCatalog;
 }
 
 void returnFromWeReadDownload() {
-    if (wereadJob == WeReadJob::DownloadCatalog || wereadDownloadFromShelf) enter(Page::WeReadShelfMenu);
+    if (wereadJob == WeReadJob::Chapter) enter(Page::WeReadRange,wrChapter+1);
+    else if (wereadJob == WeReadJob::DownloadCatalog) enter(Page::WeReadShelfMenu);
     else enter(Page::WeReadDetail, 6);
 }
 
@@ -616,8 +642,16 @@ void showBusyPopup(const char* heading, Y1Epd::Refresh mode = Y1Epd::Refresh::Fr
 void scanWifiChoices() {
     selection = 0;
     message.clear();
-    phone.start(180000);
-    if (!wifiStation.startScan()) message = "无法扫描 Wi-Fi";
+    // Scan before advertising phone provisioning over BLE to reserve internal RAM for Wi-Fi.
+    if (phone.linked()) {
+        message = "请先断开手机连接再扫描";
+        dirty = true;
+        return;
+    }
+    if (phone.on()) phone.stop();
+    if (!wifiStation.startScan()) {
+        message = "正在连接 Wi-Fi";
+    }
     dirty = true;
 }
 
@@ -627,10 +661,18 @@ void openSavedWifi(unsigned focus = 0) {
     enter(Page::SavedWifi, savedWifiNames.empty() ? 0 : min(focus, unsigned(savedWifiNames.size() - 1)));
 }
 
+const char* wifiScanMessage(bool afterConnect) {
+    if (wifiStation.scanFailed()) return "扫描失败，请重新扫描";
+    if (!wifiStation.networkCount()) return "未找到可用的 Wi-Fi";
+    return afterConnect ? "Wi-Fi 连接失败，请选择网络" : "请选择 Wi-Fi";
+}
+
 void showWifiChoicesAfterFailure() {
-    if (!wifiStation.hasScanResults()) scanWifiChoices();
-    else phone.start(180000);
-    message = "Wi-Fi 连接失败，请选择网络";
+    if (!wifiStation.hasScanResults() && !wifiStation.scanFailed()) {
+        scanWifiChoices();
+        return;
+    }
+    message = wifiScanMessage(true);
     dirty = true;
 }
 
@@ -793,8 +835,97 @@ void beginFanqieNeighborPrefetch(const FanqieChapter& chapter, const String& sou
 void maybePrefetchFanqieNeighbor();
 void finishFanqieNeighborPrefetch(bool downloaded);
 
+// The worker owns its catalog/book/target until completion. Only the UI thread
+// opens a chapter, and only after an explicit turn on the same reader page.
+bool wrSerialReading() {
+    return page==Page::Reader && !locking && dialog==Dialog::None && reader.ready() && readingMode==ReadingMode::WeRead && reader.path().indexOf(".serial/")>=0;
+}
+void bindWrChapter() {
+    if (wrBound==reader.path() || (wereadJobActive && wereadJob==WeReadJob::Neighbor)) return;
+    wrBound=reader.path(); wrChecked.clear(); wrSource.clear(); wrFailed=false; wrIndex=-1;
+    const int slash=wrBound.lastIndexOf('/');
+    const String id=wrBound.substring(slash+1,wrBound.length()-5);
+    if (!wrReadingCatalog || wrReadingBook.bookId!=id || (id==wrCatalogBook && wrCatalog!=wrReadingCatalog)) {
+        wrReadingBook={}; wrReadingBook.bookId=id; wrReadingBook.title=id;
+        for(const auto& b:weread.books()) if(b.bookId==id){wrReadingBook=b;break;}
+        if(id==wrCatalogBook && !wrCatalog->chapterIds.empty()) wrReadingCatalog=wrCatalog;
+        else { wrReadingCatalog=std::make_shared<WeReadDetails>(); weread.cachedCatalog(wrReadingBook,*wrReadingCatalog); }
+    }
+    const int sep=wrBound.lastIndexOf('-',slash);
+    if(sep<0) return;
+    const String cid=wrBound.substring(sep+1,slash);
+    if(weread.serialPath(wrReadingBook,cid)!=wrBound) return;
+    const auto& ids=wrReadingCatalog->chapterIds;
+    const auto it=std::find(ids.begin(),ids.end(),cid);
+    if(it!=ids.end()) wrIndex=it-ids.begin();
+    weread.rememberSerial(wrBound);
+}
+void wrBoundaryFailure() {
+    if(readerReturnPage==Page::WeReadRange) {
+        reader.save(); queueWeReadProgress(); enter(Page::WeReadRange,readerReturnFocus);
+        message="未能获取相邻章节，已返回目录";
+    } else message="已到已下载章节末尾";
+    dirty=true;
+}
+bool wrOpenNeighbor(const String& path,int direction,unsigned target) {
+    queueWeReadProgress();
+    if(!prepareBook(path)) { wrBoundaryFailure(); return false; }
+    reader.goToTextEdge(direction<0); reader.save(); wereadSavedOffset=UINT32_MAX;
+    if(readerReturnPage==Page::WeReadRange) readerReturnFocus=target+1;
+    enterReaderWithFullRefresh(); return true;
+}
+void wrNeighbor(int direction,bool turn) {
+    bindWrChapter();
+    if(wrBound!=reader.path() || wrIndex<0 || !wrReadingCatalog) {if(turn) wrBoundaryFailure();return;}
+    if(!turn && wrChecked==wrBound) return;
+    const int next=wrIndex+direction;
+    if(next<0 || next>=int(wrReadingCatalog->chapterIds.size())) {
+        if(!turn) wrChecked=wrBound;
+        else {message=direction>0?"已到全书末尾":"已到全书开头"; dirty=true;} return;
+    }
+    if(wrSource.length()) {
+        if(turn && wrSource==wrBound && wrDirection==direction) wrAdvance=true;
+        else if(turn && direction!=wrDirection) {
+            wrAdvance=false;
+            const String other=weread.serialPath(wrReadingBook,wrReadingCatalog->chapterIds[next]);
+            if(other.length() && SD.exists(WeReadClient::archivePath(SD,other))) wrOpenNeighbor(other,direction,next);
+        }
+        return;
+    }
+    const String dest=weread.serialPath(wrReadingBook,wrReadingCatalog->chapterIds[next]);
+    if(dest.length() && SD.exists(WeReadClient::archivePath(SD,dest))) {
+        if(turn) wrOpenNeighbor(dest,direction,next); else wrChecked=wrBound;
+        return;
+    }
+    if(wrChecked==wrBound && wrFailed && wrDirection==direction) {if(turn) wrBoundaryFailure();return;}
+    if(wereadJobActive || fanqieJobActive || weread.busyLogin()) return;
+    wrTarget=next; wrDirection=direction; wrImages=wereadImages; wrFailed=false;
+    wrSource=wrBound; wrChecked=wrBound; wrAdvance=turn;
+    if(!wifiStation.connected() && !wifiStation.connecting()) wifiStation.connectKnown();
+}
+void serviceWrNeighbor() {
+    if(!wrSource.length() || (wereadJobActive && wereadJob==WeReadJob::Neighbor)) return;
+    if(!wrSerialReading() || reader.path()!=wrSource) {wrSource.clear();wrChecked.clear();return;}
+    if(wifiStation.connecting() || wereadJobActive || fanqieJobActive || weread.busyLogin()) return;
+    if(wifiStation.connected() && weread.hasSession() && startWeReadJob(WeReadJob::Neighbor)) return;
+    wrSource.clear(); wrFailed=true; if(wrAdvance) wrBoundaryFailure();
+}
+void finishWrNeighbor() {
+    const bool same=wrSerialReading() && wrSource==reader.path();
+    wrSource.clear(); wrFailed=!wereadJobSucceeded;
+    if(same && wrAdvance) {
+        if(wereadJobSucceeded) wrOpenNeighbor(wrNeighborResult,wrDirection,wrTarget);
+        else wrBoundaryFailure();
+    }
+    wrAdvance=false;
+}
+bool wrNearChapterEnd(size_t page, size_t total) { return page && page<=total && total-page<5; }
 bool turnReadingPage(int direction) {
     if (page != Page::Reader || !reader.ready()) return false;
+    if(wrSerialReading()) {
+        if(reader.move(direction,false)) {wrAdvance=false; message.clear();return true;}
+        wrNeighbor(direction,true);return false;
+    }
     if (readingMode != ReadingMode::Fanqie) return reader.move(direction);
     if (reader.move(direction, false)) {
         fanqieNeighborAdvanceRequested = false;
@@ -1218,7 +1349,7 @@ void showWeReadLogin() {
 
 void requestWeReadJob(WeReadJob job) {
     if (wereadJobActive) {
-        if (wereadJob == WeReadJob::Pending || wereadJob == WeReadJob::Covers) {
+        if (wereadJob == WeReadJob::Pending || wereadJob == WeReadJob::Covers || wereadJob == WeReadJob::Neighbor) {
             wereadForegroundJob = job;
             wereadForegroundWaiting = true;
             enter(Page::WeReadLoading);
@@ -1401,8 +1532,8 @@ unsigned listCount() {
             const auto* book = selectedWeReadShelfBook();
             return unsigned(WeReadShelfAction::Delete) - weReadShelfMenuOffset() + unsigned(book && weread.hasCache(*book));
         }
-        case Page::WeReadDetail: return 7 + unsigned(weread.hasPreview(wereadSelectedBook));
-        case Page::WeReadRange: return wereadDetails.chapterTitles.size();
+        case Page::WeReadDetail: return 7;
+        case Page::WeReadRange: return 1 + wrCatalog->chapterTitles.size();
         case Page::WeReadIntro: return (wereadIntroLines.size() + 8) / 9;
         case Page::WeReadProgress: return wereadCloudMapped ? 3 : 2;
         case Page::WeReadCache: return wereadCachedBooks.size();
@@ -1425,7 +1556,7 @@ unsigned listCount() {
         case Page::Settings: return options.size() + (powerSettings() || location == "连接" ? 2 : (location == "阅读"));
         case Page::Wallpapers: return entries.size() + 1;
         case Page::Fonts: return entries.size() + 1;
-        case Page::Menu: return 7 + unsigned(reader.canReturnFromJump()) + unsigned(readingMode != ReadingMode::Local);
+        case Page::Menu: return 8 + unsigned(reader.canReturnFromJump()) + unsigned(readingMode != ReadingMode::Local);
         case Page::Chapters: return readingMode == ReadingMode::Fanqie ? fanqie.chapters().size() : reader.chapters().size();
         case Page::Stats: return reader.history().size();
         case Page::ImageMenu: return sizeof(ImageActions) / sizeof(*ImageActions);
@@ -1529,7 +1660,7 @@ String entry(unsigned index) {
             return entries[index - 1].startsWith("/Pictures/") ? entries[index - 1].substring(10) : entries[index - 1];
         case Page::Menu: {
             const char* const menu[] = {"章节目录", "按页码跳转", "按进度跳转", "阅读设置",
-                                        "回到书架", "收藏状态", "跳回出发位置"};
+                                        "回到书架", "收藏状态", "全刷当前页", "跳回出发位置"};
             if (index + 1 == listCount()) return SwitchReadingMode;
             if (readingMode != ReadingMode::Local && index + 2 == listCount()) return "同步阅读进度";
             return menu[index];
@@ -1546,8 +1677,8 @@ String entry(unsigned index) {
         case Page::WeReadShelfMenu:
             switch (WeReadShelfAction(index + weReadShelfMenuOffset())) {
                 case WeReadShelfAction::OpenOrDownload:
-                    return weread.hasCache(*selectedWeReadShelfBook()) ? "打开所选书籍" : "下载书籍";
-                case WeReadShelfAction::Details: return "查看书籍详情";
+                    return "章节目录 · 在线阅读";
+                case WeReadShelfAction::Details: return "下载与书籍详情";
                 case WeReadShelfAction::Refresh: return "刷新微信读书书架";
                 case WeReadShelfAction::Cache: return "管理已缓存书籍";
                 case WeReadShelfAction::Login: return weread.hasSession() ? "退出微信读书登录" : "登录微信读书";
@@ -1558,17 +1689,16 @@ String entry(unsigned index) {
             switch (index) {
                 case 0: return "打开已缓存正文";
                 case 1: return "查看简介";
-                case 2: return String("开始章节 ") + (wereadDetails.chapterIds.empty() ? "—" : String(wereadFirst + 1));
-                case 3: return String("结束章节 ") + (wereadDetails.chapterIds.empty() ? "—" : String(wereadLast + 1));
+                case 2: return String("开始章节 ") + (wrCatalog->chapterIds.empty() ? "—" : String(wereadFirst + 1));
+                case 3: return String("结束章节 ") + (wrCatalog->chapterIds.empty() ? "—" : String(wereadLast + 1));
                 case 4: return "恢复全书范围";
                 case 5: return wereadImages ? "插图：一并下载" : "插图：仅下载文字";
                 case 6:
-                    if (weread.hasPreview(wereadSelectedBook)) return "重新下载全书";
-                    return wereadDetails.sessionExpired ? "重新登录微信读书" : "开始下载";
+                    return wrCatalog->sessionExpired ? "重新登录微信读书" : "开始下载";
                 default: return "下载所选章节";
             }
         case Page::WeReadRange:
-            return String(index + 1) + ". " + wereadDetails.chapterTitles[index];
+            return index ? String(index) + ". " + wrCatalog->chapterTitles[index-1] : String("批量下载");
         case Page::WeReadProgress:
             if (wereadCloudMapped && index == 0) return "使用微信进度";
             return index + 1 == listCount() ? "暂不同步" : "上传本机进度";
@@ -1672,7 +1802,7 @@ void drawHome() {
             bool drawnCover = false;
             const bool available = recent.length();
             if (available) {
-                String bookId = recent.substring(8);
+                String bookId = recent.substring(recent.lastIndexOf('/')+1);
                 const int dot = bookId.lastIndexOf('.');
                 if (dot > 0) bookId.remove(dot);
                 for (const auto& book : weread.books()) {
@@ -1766,9 +1896,9 @@ void drawNumberPad() {
     const bool range = dialog == Dialog::FanqieNumber;
     screen.box(left, top, width, height);
     screen.box(left + 2, top + 2, width - 4, height - 4, 1);
-    screen.centered(screen.width() / 2, top + 17, range ? (fanqiePickingLast ? "结束章节" : "起始章节") : pageNumber ? "跳到页码" : "跳到百分比", 26);
+    screen.centered(screen.width() / 2, top + 17, range ? ((page==Page::WeReadDetail ? wereadPickingLast : fanqiePickingLast) ? "结束章节" : "起始章节") : pageNumber ? "跳到页码" : "跳到百分比", 26);
     screen.centered(screen.width() / 2, top + 56,
-                    jumpInput + (range ? " / " + String(fanqie.chapters().size()) : String(pageNumber ? " 页" : " %")), 30, 0, true);
+                    jumpInput + (range ? " / " + String(page==Page::WeReadDetail ? wrCatalog->chapterIds.size() : fanqie.chapters().size()) : String(pageNumber ? " 页" : " %")), 30, 0, true);
     for (unsigned i = 0; i < 12; ++i) {
         const int x = left + 19 + (i % 3) * 98;
         const int y = top + 105 + (i / 3) * 55;
@@ -1835,8 +1965,9 @@ void drawDialog() {
         drawNumberPad();
         return;
     }
+    const bool sunlightDialog = dialog == Dialog::Setting && editing->key == Setting::Sunlight;
     const int width = min(424, screen.width() - 72);
-    const int height = 184;
+    const int height = sunlightDialog ? 228 : 184;
     const int x = (screen.width() - width) / 2;
     const int y = (screen.height() - height) / 2 - 18;
     const int center = screen.width() / 2;
@@ -1993,6 +2124,10 @@ void drawDialog() {
         screen.label(x + 25, y + 104, "‹", 24);
         screen.label(x + width - 37, y + 104, "›", 24);
     }
+    if (sunlightDialog) {
+        screen.centered(center, y + 154, "关闭时使用分场景刷新", 20);
+        screen.centered(center, y + 184, "开启后，屏幕可能发灰或出现残影", 20);
+    }
     hints("取消", apply, adjustable ? "减少" : "", adjustable ? "增加" : "");
 }
 
@@ -2034,8 +2169,7 @@ void render(bool fullRefresh = false) {
     if (!panelOk) return;
     using Refresh = Y1Epd::Refresh;
     static Page displayedPage = Page::Home;
-    static unsigned displayedTab = 0;
-    static unsigned displayedSelection = 0;
+    static unsigned displayedSystemSubview = 0;
     static uint32_t displayedReadingPageKey = 0;
     static bool displayedInverse = false;
     static bool displayedReadingPageHasImage = false;
@@ -2044,11 +2178,12 @@ void render(bool fullRefresh = false) {
     const uint32_t readingPageKey = reading ? reader.pageRefreshKey() : 0;
     const bool turnedPage = reading && readingPageKey != displayedReadingPageKey;
     bool readingPageHasImage = false;
-    const bool changedView = page != displayedPage ||
-        (page == Page::Home && tab != displayedTab) ||
-        (page == Page::Image && selection != displayedSelection) ||
-        ((page == Page::Covers || page == Page::WeReadShelf || page == Page::WeReadCache || page == Page::FanqieShelf || page == Page::FanqieCache) &&
-         selection / CoversPerPage != displayedSelection / CoversPerPage);
+    const bool coverGrid = page == Page::Covers || page == Page::WeReadShelf ||
+        page == Page::WeReadCache || page == Page::FanqieShelf || page == Page::FanqieCache;
+    const unsigned systemSubview = page == Page::Home ? tab :
+        page == Page::Image ? selection : coverGrid ? selection / CoversPerPage : 0;
+    const bool changedSystemView = !reading &&
+        (page != displayedPage || systemSubview != displayedSystemSubview);
     screen.useCustomFont(reading || settings.get(Setting::FontScope));
     screen.layout(reading ? settings.get(Setting::Orientation) : 0, inverse);
     screen.clear();
@@ -2235,13 +2370,14 @@ void render(bool fullRefresh = false) {
             title("微信读书");
             const char* const labels[] = {"正在读取书籍详情", "正在下载微信读书正文", "正在比较阅读进度",
                                          "正在上传阅读进度", "正在同步微信读书书架", "正在获取章节目录",
-                                         "正在同步微信读书书架", "", "", "正在获取阅读进度"};
+                                         "正在同步微信读书书架", "", "", "正在获取阅读进度", "正在下载本章", "正在准备相邻章节"};
+            static_assert(std::size(labels)==unsigned(WeReadJob::Neighbor)+1);
             const auto job = wereadForegroundWaiting ? wereadForegroundJob : wereadJob;
             const bool cancelling = !wereadForegroundWaiting && weread.cancelled();
             String detail = "请稍候";
             if (!wereadForegroundWaiting && job == WeReadJob::Download) {
                 detail = String(wereadCompleted) + " / " + String(wereadLast - wereadFirst + 1);
-                if (wereadDetails.trialOnly || wereadPreviews) detail += " · 部分章节仅提供试读";
+                if (wrCatalog->trialOnly || wereadPreviews) detail += " · 部分章节仅提供试读";
             }
             drawBusyPopup(cancelling ? "正在取消下载" : labels[unsigned(job)], detail);
             if (!wereadForegroundWaiting && canCancelWeReadDownload() && !cancelling)
@@ -2256,9 +2392,9 @@ void render(bool fullRefresh = false) {
             screen.bookLabel(164, 149, wereadSelectedBook.author, 19, screen.width() - 199);
             {
                 String summary;
-                if (!wereadDetails.chapterIds.empty()) summary = String(wereadDetails.chapterIds.size()) + " 章";
+                if (!wrCatalog->chapterIds.empty()) summary = String(wrCatalog->chapterIds.size()) + " 章";
                 const char* trial = weread.hasPreview(wereadSelectedBook) ? "试读版" :
-                    (wereadDetails.trialOnly ? "仅可试读" : "");
+                    (wrCatalog->trialOnly ? "仅可试读" : "");
                 if (*trial) {
                     if (summary.length()) summary += " · ";
                     summary += trial;
@@ -2269,7 +2405,7 @@ void render(bool fullRefresh = false) {
             hints("返回", "确认", "上一项", "下一项");
             break;
         case Page::WeReadRange:
-            title(wereadPickingLast ? "选择结束章节" : "选择开始章节");
+            title("微信读书 · 章节目录");
             list(128);
             hints("返回", "选择", "上一项", "下一项");
             break;
@@ -2481,20 +2617,25 @@ void render(bool fullRefresh = false) {
         screen.label(39, screen.height() - 94, message, 21);
     }
     if (dialog != Dialog::None) drawDialog();
-    const bool needsFull = fullRefresh || changedView ||
-        inverse != displayedInverse || (reading && readerNeedsFullRefresh) ||
-        (turnedPage && (readingPageHasImage || displayedReadingPageHasImage));
-    Refresh mode = Refresh::Frame;
-    if (needsFull) mode = Refresh::Full;
-    else if (reading) mode = turnedPage ? Refresh::ReaderTurn : Refresh::ReaderRedraw;
-    if (screen.refresh(mode, reading ? settings.fullRefreshPages() : 0)) {
+    const bool needsFull = fullRefresh || changedSystemView || (reading &&
+        (readerNeedsFullRefresh || inverse != displayedInverse));
+    const bool grayImagePage = reading && readingPageHasImage && settings.get(Setting::Picture) == 0;
+    // Image-to-text clears to white and draws monochrome without shifting
+    // the reader's scheduled full-refresh interval.
+    const y1refresh::ReadingPage readingPage{
+        readingPageHasImage, grayImagePage, displayedReadingPageHasImage};
+    Refresh mode = needsFull ? Refresh::Full : Refresh::Frame;
+    if (reading) mode = needsFull ? Refresh::ReaderFull :
+        (turnedPage ? Refresh::ReaderTurn : Refresh::ReaderRedraw);
+    if (screen.refresh(mode, reading ? settings.fullRefreshPages() : 0, readingPage)) {
         displayedPage = page;
-        displayedTab = tab;
-        displayedSelection = selection;
-        displayedReadingPageKey = readingPageKey;
-        displayedInverse = inverse;
-        if (reading) displayedReadingPageHasImage = readingPageHasImage;
-        if (reading) readerNeedsFullRefresh = false;
+        displayedSystemSubview = systemSubview;
+        displayedReadingPageHasImage = reading && readingPageHasImage;
+        if (reading) {
+            displayedReadingPageKey = readingPageKey;
+            displayedInverse = inverse;
+            readerNeedsFullRefresh = false;
+        }
     }
     dirty = false;
 }
@@ -2568,7 +2709,7 @@ bool compareWeReadProgress(bool explicitRequest) {
 
 void showWeReadIntro() {
     wereadIntroLines.clear();
-    const char* next = wereadDetails.introduction.c_str();
+    const char* next = wrCatalog->introduction.c_str();
     const char* start = next;
     int width = 0;
     while (*next) {
@@ -2626,7 +2767,7 @@ void openBook(String book, bool rememberOrigin, bool compare, uint32_t position)
     if (rememberOrigin && page != Page::Reader) {
         readerReturnPage = page;
         readerReturnFocus = selection;
-        readerReturnLocation = location;
+        readerReturnLocation = page==Page::WeReadRange ? wrCatalogBook : location;
         fanqieNeighborCheckedPath.clear();
         fanqieNeighborFailed = false;
     }
@@ -2687,7 +2828,7 @@ void paintStandby(File& image, const char* fallback, Standby state, bool normalS
             const size_t size = tinfl_decompress_mem_to_mem(
                 pixels, y1hw::GrayFrameBytes, compressed, end - compressed,
                 TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-            drawn = size == y1hw::GrayFrameBytes && screen.image(pixels, size);
+            drawn = size == y1hw::GrayFrameBytes && screen.image(pixels, size, mode == 0);
             free(pixels);
         }
     }
@@ -2700,7 +2841,7 @@ void paintStandby(File& image, const char* fallback, Standby state, bool normalS
             const size_t size = tinfl_decompress_mem_to_mem(
                 pixels, y1hw::GrayFrameBytes, compressed, end - compressed,
                 TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-            drawn = size == y1hw::GrayFrameBytes && screen.image(pixels, size);
+            drawn = size == y1hw::GrayFrameBytes && screen.image(pixels, size, mode == 0);
             free(pixels);
         }
         usingBuiltinOffImage = drawn;
@@ -2714,7 +2855,7 @@ void paintStandby(File& image, const char* fallback, Standby state, bool normalS
 }
 
 void drawStandby(const char* path, const char* fallback, Standby state = Standby::Lock,
-                 bool showOpeningBook = false) {
+                 bool showOpeningBook = false, bool clean = false) {
     if (!panelOk) return;
     screen.layout(0);
     screen.useCustomFont(settings.get(Setting::FontScope));
@@ -2723,7 +2864,8 @@ void drawStandby(const char* path, const char* fallback, Standby state = Standby
     if (path && cardOk) image = SD.open(path);
     paintStandby(image, fallback, state, state == Standby::Off && path);
     if (showOpeningBook) openingBookNotice();
-    screen.refresh(showOpeningBook ? Y1Epd::Refresh::WakeNotice : Y1Epd::Refresh::Full);
+    const auto refresh = clean ? Y1Epd::Refresh::StandbyFull : Y1Epd::Refresh::Full;
+    screen.refresh(refresh);
 }
 
 void waitForPowerRelease() {
@@ -2733,7 +2875,10 @@ void waitForPowerRelease() {
 
 void deepSleep(bool waitForRelease = true) {
     if (waitForRelease) waitForPowerRelease();
+#ifndef Y1_LOCK_TRACE
     powerStatus.stopLight();
+#endif
+    if (panelOk) epd.powerDown();
     const auto power = static_cast<gpio_num_t>(y1hw::Keys[y1hw::PowerKeyIndex]);
     rtc_gpio_pullup_dis(power);
     rtc_gpio_pulldown_en(power);
@@ -2746,7 +2891,13 @@ void deepSleep(bool waitForRelease = true) {
     gpio_hold_en(static_cast<gpio_num_t>(y1hw::PowerHold));
     gpio_deep_sleep_hold_en();
     Serial.println("Y1 deep sleep");
+#ifdef Y1_LOCK_TRACE
+    epd.logLockSleep();
+#endif
     Serial.flush();
+#ifdef Y1_LOCK_TRACE
+    powerStatus.stopLight(); // Lights out marks MCU sleep in a battery-only recording.
+#endif
     esp_deep_sleep_start();
 }
 
@@ -2864,13 +3015,14 @@ void drawTodo(const String& content, int top, int bottom, int rightInset) {
     if (visible < total) screen.label(32, bottom - 23, "还有 " + String(total - visible) + " 条", 19, 0, 2);
 }
 
-void paintLock(const String& todo, const String& messages, bool showOpeningBook = false) {
+void paintLock(const String& todo, const String& messages, bool showOpeningBook = false,
+               bool clean = false) {
     if (!panelOk) return;
     if (!todo.length() && !messages.length()) {
         // A timer wake only needs the card for the lock screen assets.
         mountCardStorage();
         if (cardOk && settings.get(Setting::FontScope)) mountCard(Screen::FontLoad::Wake);
-        drawStandby(LockImage, "已锁屏", Standby::Lock, showOpeningBook);
+        drawStandby(LockImage, "已锁屏", Standby::Lock, showOpeningBook, clean);
         return;
     }
     screen.layout(0);
@@ -2890,7 +3042,7 @@ void paintLock(const String& todo, const String& messages, bool showOpeningBook 
     }
     standbyHints(Standby::Lock);
     if (showOpeningBook) openingBookNotice();
-    screen.refresh(showOpeningBook ? Y1Epd::Refresh::WakeNotice : Y1Epd::Refresh::Full);
+    screen.refresh(clean ? Y1Epd::Refresh::StandbyFull : Y1Epd::Refresh::Full);
 }
 
 void refreshLock() {
@@ -2909,10 +3061,12 @@ void refreshLock() {
     const String currentMessages = phone.gotMessages ? phone.messages : String();
     currentMessages.toCharArray(visibleMessages, sizeof(visibleMessages));
     visibleTodo = lockedMode == 1 || lockedMode == 3;
-    paintLock(todo, currentMessages);
+    paintLock(todo, currentMessages, false, true);
 }
 
 void lock() {
+    wrSource.clear(); wrChecked.clear(); wrAdvance=false;
+    if(wereadJobActive && wereadJob==WeReadJob::Neighbor) weread.cancelOperation();
     locking = true;
     xQueueReset(keys);
     lockPollStarted = millis();
@@ -2980,6 +3134,8 @@ void lock() {
     if ((page == Page::WeReadLogin || (page == Page::Wifi && waitingForWeRead)) &&
         (wereadJob == WeReadJob::Details || canCancelWeReadDownload()))
         wereadSelectedBook.bookId.toCharArray(lockedPage.wereadLoginBookId, sizeof(lockedPage.wereadLoginBookId));
+    if(page==Page::WeReadRange || page==Page::WeReadDetail || page==Page::WeReadIntro)
+        wrCatalogBook.toCharArray(lockedPage.wereadLoginBookId,sizeof(lockedPage.wereadLoginBookId));
     location.toCharArray(lockedPage.location, sizeof(lockedPage.location));
     currentImage.toCharArray(lockedPage.image, sizeof(lockedPage.image));
     readerReturnLocation.toCharArray(lockedPage.readerLocation, sizeof(lockedPage.readerLocation));
@@ -2990,13 +3146,21 @@ void lock() {
     queueWeReadProgress();
     stopTransfer();
     visibleMessages[0] = '\0';
+#ifdef Y1_LOCK_TRACE
+    wifiStation.stop(); // Keep Wi-Fi teardown outside the observation windows.
+    powerStatus.stopLight();
+    if (panelOk) epd.armLockTrace();
+#endif
     if (lockedMode) {
         refreshLock();
     } else {
         phone.stop();
-        drawStandby(temporary ? TempImage : LockImage, "已锁屏", temporary ? Standby::Temporary : Standby::Lock);
+        drawStandby(temporary ? TempImage : LockImage, "已锁屏",
+                    temporary ? Standby::Temporary : Standby::Lock, false, true);
     }
+#ifndef Y1_LOCK_TRACE
     wifiStation.stop();
+#endif
     deepSleep();
 }
 
@@ -3013,6 +3177,7 @@ bool powerKeyHeld() {
     waitForPowerRelease();
     powerStatus.stopLight();
     retainedLock = 0;
+    if (panelOk) epd.powerDown();
     gpio_hold_dis(static_cast<gpio_num_t>(y1hw::PowerHold));
     digitalWrite(y1hw::PowerHold, LOW);
     // On battery, GPIO 3 releases the latch and cuts the board's supply.
@@ -3032,7 +3197,8 @@ void powerOff(bool depleted = false) {
     queueWeReadProgress();
     stopTransfer();
     phone.stop();
-    drawStandby(depleted ? nullptr : OffImage, depleted ? "电量已耗尽" : "已关机", Standby::Off);
+    drawStandby(depleted ? nullptr : OffImage, depleted ? "电量已耗尽" : "已关机",
+                Standby::Off, false, true);
     releasePower();
 }
 
@@ -3193,9 +3359,19 @@ void restoreLockedPage() {
             if (weread.books()[i].bookId != lockedPage.wereadLoginBookId) continue;
             wereadSelectedBook = weread.books()[i];
             wereadShelfFocus = i;
-            wereadDetails.sessionExpired = !weread.hasSession();
+            wrCatalog->sessionExpired = !weread.hasSession();
             wereadJob = WeReadJob::Details;
             break;
+        }
+    }
+    if(target==Page::WeReadRange || target==Page::WeReadDetail || target==Page::WeReadIntro || readerReturnPage==Page::WeReadRange) {
+        const String id=(target==Page::WeReadRange || target==Page::WeReadDetail || target==Page::WeReadIntro) ? String(lockedPage.wereadLoginBookId) : readerReturnLocation;
+        wereadSelectedBook={}; wereadSelectedBook.bookId=id; wereadSelectedBook.title=id;
+        for(const auto& b:weread.books()) if(b.bookId==id) {wereadSelectedBook=b;break;}
+        wrCatalogBook=id; wrCatalog=std::make_shared<WeReadDetails>();
+        if(!id.isEmpty() && weread.cachedCatalog(wereadSelectedBook,*wrCatalog)) wereadLast=wrCatalog->chapterIds.size()-1;
+        if(target==Page::WeReadRange || target==Page::WeReadDetail || target==Page::WeReadIntro) {
+            enter(Page::WeReadRange,min(target==Page::WeReadRange?focus:0U,unsigned(wrCatalog->chapterIds.size()))); return;
         }
     }
     switch (target) {
@@ -3358,10 +3534,10 @@ void previous() {
             if (canCancelWeReadDownload() && !weread.cancelled()) { weread.cancelOperation(); dirty = true; }
             break;
         case Page::WeReadDetail:
-            enter(Page::WeReadShelf, wereadShelfFocus);
+            if(wrDetailFromCatalog) enter(Page::WeReadRange,0); else enter(Page::WeReadShelf, wereadShelfFocus);
             break;
         case Page::WeReadIntro: enter(Page::WeReadDetail, 1); break;
-        case Page::WeReadRange: enter(Page::WeReadDetail, wereadPickingLast ? 3 : 2); break;
+        case Page::WeReadRange: enter(Page::WeReadShelfMenu); break;
         case Page::WeReadProgress: finishWeReadProgress(); break;
         case Page::WeReadCache:
             if (wereadLocalFromOnlineMenu && wifiStation.connected())
@@ -3373,6 +3549,7 @@ void previous() {
             queueWeReadProgress();
             if (readerReturnPage == Page::Home) enter(Page::Home, 0);
             else if (readerReturnPage == Page::Books) scan(readerReturnLocation, Page::Books, readerReturnFocus);
+            else if (readerReturnPage == Page::WeReadRange) enter(Page::WeReadRange, readerReturnFocus);
             else if (readerReturnPage == Page::WeReadShelf) openWeReadOnline(readerReturnFocus);
             else if (readerReturnPage == Page::WeReadCache) enter(Page::WeReadCache, readerReturnFocus);
             else if (readerReturnPage == Page::FanqieCache) openFanqieCache(readerReturnFocus);
@@ -3739,14 +3916,8 @@ void confirm() {
             switch (WeReadShelfAction(selection + weReadShelfMenuOffset())) {
                 case WeReadShelfAction::OpenOrDownload: {
                     const auto& book = *selectedWeReadShelfBook();
-                    const String cached = weread.cachedBook(book);
-                    if (cached.length()) {
-                        enter(Page::WeReadShelf, wereadShelfFocus);
-                        openBook(cached, true, false);
-                    } else {
-                        wereadSelectedBook = book;
-                        requestWeReadJob(WeReadJob::DownloadCatalog);
-                    }
+                    wereadSelectedBook = book;
+                    requestWeReadJob(WeReadJob::DownloadCatalog);
                     break;
                 }
                 case WeReadShelfAction::Details: showWeReadDetails(*selectedWeReadShelfBook()); break;
@@ -3761,42 +3932,39 @@ void confirm() {
             break;
         case Page::WeReadDetail:
             if (selection == 0) {
-                const String book = weread.cachedBook(wereadSelectedBook);
+                const String legacy="/WeRead/"+wereadSelectedBook.bookId+".epub";
+                const String book = SD.exists(WeReadClient::archivePath(SD,legacy)) ? legacy : weread.cachedBook(wereadSelectedBook);
                 if (book.length()) {
                     enter(Page::WeReadShelf, wereadShelfFocus);
                     openBook(book);
                 } else { message = "暂无缓存"; dirty = true; }
             } else if (selection == 1) showWeReadIntro();
             else if (selection == 5) { wereadImages = !wereadImages; dirty = true; }
-            else if (selection >= 6 && (!weread.hasSession() || wereadDetails.sessionExpired || wereadDetails.chapterIds.empty())) {
+            else if (selection >= 6 && (!weread.hasSession() || wrCatalog->sessionExpired || wrCatalog->chapterIds.empty())) {
                 requestWeReadJob(WeReadJob::Details);
-            } else if (wereadDetails.chapterIds.empty()) {
+            } else if (wrCatalog->chapterIds.empty()) {
                 message = "获取微信读书章节目录失败";
                 dirty = true;
             } else if (selection == 2 || selection == 3) {
                 wereadPickingLast = selection == 3;
-                enter(Page::WeReadRange, wereadPickingLast ? wereadLast : wereadFirst);
+                jumpInput=String(1+(wereadPickingLast ? wereadLast : wereadFirst)); jumpFresh=true; jumpKey=0;
+                showDialog(Dialog::FanqieNumber);
             } else if (selection == 4) {
                 wereadFirst = 0;
-                wereadLast = wereadDetails.chapterIds.size() - 1;
+                wereadLast = wrCatalog->chapterIds.size() - 1;
                 dirty = true;
             } else if (selection >= 6) {
-                if (selection == 6 && weread.hasPreview(wereadSelectedBook)) {
-                    wereadFirst = 0;
-                    wereadLast = wereadDetails.chapterIds.size() - 1;
-                }
-                requestWeReadDownload(false);
+                requestWeReadDownload();
             }
             break;
         case Page::WeReadRange:
-            if (wereadPickingLast) {
-                wereadLast = selection;
-                wereadFirst = min(wereadFirst, wereadLast);
-            } else {
-                wereadFirst = selection;
-                wereadLast = max(wereadFirst, wereadLast);
+            if (!selection) { wrDetailFromCatalog=true; enter(Page::WeReadDetail,6); break; }
+            wrChapter=selection-1;
+            if (wrChapter<wrCatalog->chapterIds.size()) {
+                const String cached=weread.serialPath(wereadSelectedBook,wrCatalog->chapterIds[wrChapter]);
+                if (cached.length() && SD.exists(WeReadClient::archivePath(SD,cached))) openBook(cached,true,false);
+                else requestWeReadJob(WeReadJob::Chapter);
             }
-            enter(Page::WeReadDetail, wereadPickingLast ? 3 : 2);
             break;
         case Page::WeReadProgress:
             if (selection + 1 == listCount()) finishWeReadProgress();
@@ -3868,7 +4036,6 @@ void confirm() {
                 scanWifiChoices();
             } else if (wifiStation.networkSaved(selection)) {
                 message = wifiStation.connectSaved(wifiStation.networkSsid(selection)) ? "正在连接 Wi-Fi" : "连接失败";
-                if (waitingForWeRead || waitingForFanqieWifi) phone.start(180000);
             } else {
                 wifiMethod = 0;
                 showDialog(Dialog::WifiMethod);
@@ -3889,6 +4056,7 @@ void confirm() {
                 showReadingModes();
             } else if (selection == 0) {
                 if (readingMode == ReadingMode::Fanqie) openFanqieReaderChapters();
+                else if(readerReturnPage==Page::WeReadRange) enter(Page::WeReadRange,readerReturnFocus);
                 else { location = "章节目录"; enter(Page::Chapters); }
             }
             else if (selection == 1 || selection == 2) {
@@ -3908,12 +4076,14 @@ void confirm() {
                         restoreFanqieCatalog(readerReturnLocation, readerReturnFocus);
                     else openFanqieCache(fanqieCacheFocus);
                 } else if (readingMode == ReadingMode::Local) openShelf(Page::Covers);
+                else if (readerReturnPage == Page::WeReadRange) enter(Page::WeReadRange, readerReturnFocus);
                 else if (readerReturnPage == Page::WeReadShelf) openWeReadOnline(readerReturnFocus);
                 else if (readerReturnPage == Page::WeReadCache) enter(Page::WeReadCache, readerReturnFocus);
                 else openWeReadLocal();
             }
             else if (selection == 5) showDialog(Dialog::Favorite);
-            else if (selection == 6 && reader.canReturnFromJump()) {
+            else if (selection == 6) enterReaderWithFullRefresh();
+            else if (selection == 7 && reader.canReturnFromJump()) {
                 if (reader.returnFromJump()) enterReaderWithFullRefresh();
             }
             break;
@@ -4003,11 +4173,11 @@ bool removeWeReadBook(const WeReadBook& book) {
     const String path = "/WeRead/" + book.bookId;
     const String text = path + ".txt";
     const String epub = path + ".epub";
-    const bool reading = reader.ready() && (reader.path() == text || reader.path() == epub);
+    const bool reading = reader.ready() && (reader.path() == text || reader.path() == epub || reader.path().startsWith("/WeRead/."+book.bookId+".serial/"));
     if (reading) reader.close();
     if (!weread.deleteDownload(book)) return false;
     const String recent = settings.storage().getString("wrRecent", "");
-    if (recent == text || recent == epub) settings.storage().remove("wrRecent");
+    if (recent == text || recent == epub || recent.startsWith("/WeRead/."+book.bookId+".serial/")) settings.storage().remove("wrRecent");
     library.clearCovers();
     if (page == Page::WeReadShelfMenu) enter(Page::WeReadShelf, wereadShelfFocus);
     else if (page == Page::WeReadCache || page == Page::WeReadShelf) enter(page, selection);
@@ -4137,6 +4307,10 @@ void applyDialog() {
         }
         case Dialog::FanqieNumber: {
             const long n = jumpInput.toInt();
+            if (page==Page::WeReadDetail) {
+                if (!fqserial::setRangeChapter(n,wrCatalog->chapterIds.size(),wereadPickingLast,wereadFirst,wereadLast)) message="章号超出范围";
+                break;
+            }
             if (!fqserial::setRangeChapter(n, fanqie.chapters().size(), fanqiePickingLast, fanqieFirst, fanqieLast)) {
                 message = "章号超出范围";
                 break;
@@ -4463,11 +4637,31 @@ void handle(const Event& event) {
     }
 }
 
+bool startRemoteWifiScan() {
+    if ((page != Page::Home && page != Page::Wifi) || dialog != Dialog::None ||
+        wifiStation.connecting() || wifiStation.scanning() || transfer.active() || phone.transferring() ||
+        wereadJobActive || fanqieJobActive || firmwareCheckActive || fanqieCoverBusy) return false;
+    // A connected phone must remain linked while the Wi-Fi driver allocates its buffers.
+    constexpr auto internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    if (phone.on() && (heap_caps_get_free_size(internal) < 48 * 1024 ||
+        heap_caps_get_largest_free_block(internal) < 16 * 1024)) return false;
+    if (!wifiStation.startScan()) return false;
+    if (page == Page::Wifi) { selection = 0; message.clear(); dirty = true; }
+    return true;
+}
+
 void debug() {
     while (Serial.available()) {
         const char c = Serial.read();
         if (c == '\r') continue;
         if (c != '\n') { if (serialCommand.length() < 500) serialCommand += c; continue; }
+#ifdef Y1_WIFI_DIAG
+        if (serialCommand == "wifi-cancel" && page == Page::Home && wifiStation.scanning() && !wifiStation.connecting())
+            wifiStation.stop();
+#endif
+        if (serialCommand == "wifi-scan" && !startRemoteWifiScan()) Serial.println("Y1WD busy");
+        if (serialCommand == "state")
+            Serial.printf("Y1WD v=1 scanning=%u connecting=%u\n", unsigned(wifiStation.scanning()), unsigned(wifiStation.connecting()));
         if (serialCommand == "state") {
             Serial.printf("Y1 version=%s page=%d selected=%u sd=%d flash=%d panel=%d transfer=%d ble=%d wifi=%d\n",
                           Y1_FIRMWARE_VERSION, int(page), selection, cardOk, flashOk,
@@ -4477,11 +4671,11 @@ void debug() {
             if (!message.isEmpty()) Serial.printf("Y1 message=%s\n", message.c_str());
             if (page == Page::WeReadDetail || page == Page::WeReadRange || page == Page::WeReadIntro)
                 Serial.printf("Y1 WeRead chapters=%u first=%u last=%u images=%d cover=%d\n",
-                    unsigned(wereadDetails.chapterIds.size()), wereadFirst + 1, wereadLast + 1,
+                    unsigned(wrCatalog->chapterIds.size()), wereadFirst + 1, wereadLast + 1,
                     wereadImages, SD.exists(WeReadClient::coverPath(wereadSelectedBook)));
             if (page == Page::WeReadDetail)
                 Serial.printf("Y1 WeRead preview=%d id=%s access=%d\n", weread.hasPreview(wereadSelectedBook),
-                              wereadSelectedBook.bookId.c_str(), wereadDetails.trialOnly);
+                              wereadSelectedBook.bookId.c_str(), wrCatalog->trialOnly);
             if (page == Page::WeReadCache || page == Page::WeReadShelf) {
                 const auto& books = page == Page::WeReadCache ? wereadCachedBooks : weread.books();
                 if (selection < books.size())
@@ -4655,7 +4849,7 @@ bool unlocked(uint32_t started) {
         if (event.key != Key::Up && !erase) continue;
         if (erase || (needsBook && !lockedMode)) mountCard(Screen::FontLoad::Wake);
         if (needsBook) {
-            if (!panelOk) panelOk = epd.begin(true);
+            if (!panelOk) panelOk = epd.begin();
             // Draw the notice before reopening the book.
             if (lockedMode) {
                 if (visibleTodo) mountCardStorage();
@@ -4692,16 +4886,17 @@ void setup() {
     phone.onFanqieDownloads(fanqiePhoneDownloads, deleteFanqiePhoneDownload);
     transfer.onFontDeletion(deleteReaderFont);
     settings.begin();
+    epd.setSunlightMode(settings.get(Setting::Sunlight));
     if (timerPoll) {
         lockPollStarted = wakeStarted;
         if (!timerWakeRequested()) phone.fetch(false, true, 7500, timerWakeRequested);
         phone.stop();
         if (!timerWakeRequested() && phone.gotMessages && phone.messages != visibleMessages) {
             powerStatus.sample(millis());
-            panelOk = epd.begin(true);
+            panelOk = epd.begin();
             phone.messages.toCharArray(visibleMessages, sizeof(visibleMessages));
             if (visibleTodo) mountCardStorage();
-            paintLock(visibleTodo ? todoSnapshot() : String(), phone.messages);
+            paintLock(visibleTodo ? todoSnapshot() : String(), phone.messages, false, true);
         }
         // A press arriving at sleep entry can wake EXT0 immediately.
         if (!timerWakeRequested()) deepSleep(false);
@@ -4712,6 +4907,7 @@ void setup() {
     }
     setActiveReadingMode(homeReadingMode());
     wifiStation.begin();
+    phone.onWifiScan(startRemoteWifiScan);
     powerStatus.update();
     const bool restorePage = retainedLock == LockMarker;
     retainedLock = 0;
@@ -4731,7 +4927,7 @@ void setup() {
             bootSdAttemptAt = millis();
         }
     }
-    if (!panelOk) panelOk = epd.begin(resetReason == ESP_RST_DEEPSLEEP);
+    if (!panelOk) panelOk = epd.begin();
     if (restorePage) {
         restoreLockedPage();
         if (lockedRecordingResult != Recorder::Result::None) message = recordingFeedback(lockedRecordingResult);
@@ -4763,18 +4959,19 @@ void loop() {
             (wifiWasConnecting && wifiPreviousSsid != wifiStation.ssid());
         if (wifiWasConnecting && !wifiStation.connecting() && !wifiStation.connected()) {
             showWifiChoicesAfterFailure();
-        } else if (wifiWasScanning && !wifiStation.scanning() && !wifiStation.connecting() && !message.length()) {
-            message = wifiStation.hasScanResults() ? "请选择 Wi-Fi" : "无法扫描 Wi-Fi";
+        } else if (wifiWasScanning && !wifiStation.scanning() && !wifiStation.connecting()) {
+            message = wifiScanMessage(false);
         }
     }
     if (wereadWifiConnected != wifiStation.connected()) {
         wereadWifiConnected = wifiStation.connected();
         dirty = true;
-        if (page == Page::Wifi) message.clear();
+        if (page == Page::Wifi && wereadWifiConnected) message.clear();
     }
     serviceFirmwareCheck();
     serviceFanqie();
     serviceFanqieCovers();
+    serviceWrNeighbor();
     if (wereadJobActive && wereadJobDone.exchange(false)) {
         wereadJobActive = false;
         const bool progressJob = wereadJob == WeReadJob::Compare || wereadJob == WeReadJob::Apply || wereadJob == WeReadJob::Upload;
@@ -4782,7 +4979,9 @@ void loop() {
             ? (wereadExplicitSync && !wereadJobSucceeded && !wereadRetriedLogin &&
                (weread.sessionExpired() || weread.progressLoginSuggested()))
             : weread.sessionExpired();
-        if (wereadJob == WeReadJob::Pending) {
+        if(wereadJob==WeReadJob::Neighbor) {
+            finishWrNeighbor();
+        } else if (wereadJob == WeReadJob::Pending) {
             WeReadPosition latest;
             if (wereadJobSucceeded && readPendingWeRead(wereadPendingFile, latest) == wereadPendingRecord)
                 SD.remove(wereadPendingFile);
@@ -4810,51 +5009,47 @@ void loop() {
                 case WeReadJob::Details:
                 case WeReadJob::DownloadCatalog:
                     wereadFirst = 0;
-                    wereadLast = wereadDetails.chapterIds.empty() ? 0 : wereadDetails.chapterIds.size() - 1;
+                    wereadLast = wrCatalog->chapterIds.empty() ? 0 : wrCatalog->chapterIds.size() - 1;
                     wereadImages = true;
                     if (wereadJob == WeReadJob::Details) {
                         enter(Page::WeReadDetail, weread.hasCache(wereadSelectedBook) ? 0 : 6);
                         if (weread.sessionExpired()) message = weread.statusText();
-                    } else if (wereadJobSucceeded && !wereadDetails.sessionExpired && !wereadDetails.chapterIds.empty()) {
-                        requestWeReadDownload(true);
+                    } else if (wereadJobSucceeded && !wrCatalog->sessionExpired && !wrCatalog->chapterIds.empty()) {
+                        enter(Page::WeReadRange,1);
                     } else {
                         returnFromWeReadDownload();
                         if (weread.cancelled()) message = "已取消下载";
-                        else if (wereadDetails.sessionExpired) message = weread.statusText();
+                        else if (wrCatalog->sessionExpired) message = weread.statusText();
                         else message = "获取微信读书章节目录失败";
                     }
                     break;
-                case WeReadJob::Download:
-                    if (wereadJobSucceeded) {
-                        const String status = weread.statusText();
-                        const String book = wereadJobPath;
-                        library.clearCovers();
-                        openWeReadLocal();
-                        const auto downloaded = std::find_if(wereadCachedBooks.begin(), wereadCachedBooks.end(),
-                            [&](const WeReadBook& entry) { return entry.bookId == wereadSelectedBook.bookId; });
-                        if (downloaded != wereadCachedBooks.end()) selection = downloaded - wereadCachedBooks.begin();
-                        openBook(book, true, false);
-                        if (page == Page::Reader) {
-                            uint32_t restored = 0;
-                            if (weread.locateProgress(book, wereadPreviousPosition, restored)) {
-                                reader.setOffset(restored);
-                                reader.save();
-                                wereadSavedOffset = reader.textOffset();
-                            }
-                            message = status;
-                        }
-                    } else {
-                        returnFromWeReadDownload();
-                        if (weread.sessionExpired()) wereadDetails.sessionExpired = true;
-                        message = weread.cancelled() ? "已取消下载" : weread.statusText();
-                    }
+                case WeReadJob::Chapter:
+                    enter(Page::WeReadRange,wrChapter+1);
+                    if (wereadJobSucceeded) openBook(wereadJobPath,true,false);
+                    else message=weread.cancelled()?String("已取消下载"):weread.statusText();
                     break;
+                case WeReadJob::Download:
+                    enter(Page::WeReadDetail,6);
+                    message=weread.cancelled()?String("已取消下载"):weread.statusText();
+                    break;
+                case WeReadJob::Neighbor: break;
                 case WeReadJob::Apply: {
                     if (!wereadJobSucceeded || !wereadCloudMapped) {
                         finishWeReadProgress();
                         message = wereadJobSucceeded ? String("微信进度对应的章节未下载") : weread.statusText();
                         if (message.isEmpty()) message = "无法获取微信阅读进度";
                         break;
+                    }
+                    if (wrCloudChapterPath.length()) {
+                        if (!prepareBook(wrCloudChapterPath) || !weread.locateProgress(wrCloudChapterPath,wereadCloudPosition,wereadCloudOffset)) {
+                            prepareBook(wereadJobPath,wereadDeviceOffset); finishWeReadProgress(); message="无法定位微信章节进度"; break;
+                        }
+                        if(readerReturnPage==Page::WeReadRange) {
+                            const auto& ids=wrCatalog->chapterIds;
+                            auto it=std::find(ids.begin(),ids.end(),wereadCloudPosition.chapterId);
+                            if(it!=ids.end()) readerReturnFocus=1+(it-ids.begin());
+                        }
+                        weread.rememberSerial(wrCloudChapterPath);
                     }
                     screen.layout(settings.get(Setting::Orientation), settings.get(Setting::Invert));
                     screen.useCustomFont(true);
@@ -4883,7 +5078,7 @@ void loop() {
                             else if (wereadJobSucceeded) message = "阅读进度已一致";
                             else message = weread.statusText().isEmpty() ? String("无法获取微信阅读进度") : weread.statusText();
                         }
-                    } else if (!wereadDeviceOffset && wereadCloudMapped && !wereadExplicitSync) {
+                    } else if (!wereadDeviceOffset && wereadCloudMapped && wrCloudChapterPath.isEmpty() && !wereadExplicitSync) {
                         reader.setOffset(wereadCloudOffset);
                         reader.save();
                         wereadSavedOffset = reader.textOffset();
@@ -5028,7 +5223,7 @@ void loop() {
         page == Page::WeReadDetail || page == Page::WeReadIntro || page == Page::WeReadRange ||
          page == Page::WeReadProgress || page == Page::FanqieLogin || fanqieJobActive || fanqieCoverBusy ||
         wereadJobActive || weread.busyLogin() || wifiStation.connecting() || wifiStation.scanning() ||
-        fanqieNeighborPrefetchPending) {
+        fanqieNeighborPrefetchPending || wrSource.length()) {
         wereadWifiUsedAt = millis();
     } else if (millis() - wereadWifiUsedAt > 3000) {
         wifiStation.stop();
@@ -5043,6 +5238,8 @@ void loop() {
     }
     const bool fqLayout = (page == Page::Reader || page == Page::Menu) && readingMode == ReadingMode::Fanqie && reader.ready();
     if (fqLayout) fqPages.bind(reader.path());
+    // Apply changes from keys, the hotspot page and the phone before the next frame.
+    epd.setSunlightMode(settings.get(Setting::Sunlight));
     if (dirty) render();
     epd.idle();
     if (page == Page::Reader && dialog == Dialog::None) {
@@ -5052,6 +5249,10 @@ void loop() {
         if (!hadTotal && reader.indexComplete() && readingMode == ReadingMode::Local) reader.save();
         if (hadTotal != reader.indexComplete() && settings.get(Setting::Progress)) dirty = true;
         reader.checkpoint();
+        if(wrSerialReading()) {
+            bindWrChapter();
+            if(reader.indexComplete() && wrNearChapterEnd(reader.pageNumber(),reader.pageCount())) wrNeighbor(1,false);
+        }
         maybePrefetchFanqieNeighbor();
     }
     // A reader who opened the jump menu during the first pagination should not have

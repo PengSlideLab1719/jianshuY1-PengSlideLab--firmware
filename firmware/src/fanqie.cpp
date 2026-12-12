@@ -1,4 +1,6 @@
 #include "fanqie.h"
+#include "fanqie_catalog_stream.h"
+#include <functional>
 #include "fanqie_text.h"
 #include "fanqie_app_api.h"
 #include "fanqie_serial.h"
@@ -44,7 +46,7 @@ const String* cookieValue(const CookieJar& cookies, const char* name) {
 }
 
 String request(const String& url, int& status, const String& session = {}, CookieJar* jar = nullptr,
-               String* location = nullptr, const String* post = nullptr, bool readBody = true) {
+               String* location = nullptr, const String* post = nullptr, bool readBody = true, std::function<void(HTTPClient&)> streamBody = {}) {
     OnlineTlsClient client;
     client.setHandshakeTimeout(8);
     HTTPClient http;
@@ -52,6 +54,7 @@ String request(const String& url, int& status, const String& session = {}, Cooki
     http.setTimeout(8000);
     http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
     status = -1;
+    if (streamBody) http.useHTTP10(true);
     if (!http.begin(client, url)) return {};
     http.setUserAgent(UserAgent);
     http.addHeader("Accept", "application/json, text/html, */*");
@@ -63,13 +66,16 @@ String request(const String& url, int& status, const String& session = {}, Cooki
         if (const auto* csrf = cookieValue(*jar, "passport_csrf_token"))
             http.addHeader("x-tt-passport-csrf-token", *csrf);
     } else if (session.length()) http.addHeader("Cookie", session);
+    const char* transferKey = "Transfer-Encoding";
+    if (streamBody) http.collectHeaders(&transferKey, 1);
     if (post) {
         http.addHeader("Content-Type", "application/json;charset=UTF-8");
         status = http.POST(*post);
     } else status = http.GET();
     if (location) *location = http.getLocation();
     String body;
-    if (readBody && status == 200) body = http.getString();
+    if (status == 200 && streamBody) streamBody(http);
+    else if (readBody && status == 200) body = http.getString();
     http.end();
     return body;
 }
@@ -111,15 +117,29 @@ std::string readCachedChapter(fs::FS& storage, const String& path) {
     return text;
 }
 
-std::vector<FanqieChapter> readChapters(JsonArrayConst array) {
-    std::vector<FanqieChapter> result;
-    for (const JsonObjectConst item : array) {
+template<class Fill, class Add>
+bool walkChapters(Fill fill, bool online, int& code, Add add) {
+    fqcatalog::Reader<Fill> stream(fill);
+    JsonDocument item(&jsonMemory), filter(&jsonMemory);
+    for (auto key : {"itemId", "title", "isChapterLock", "realChapterOrder", "newArrival"}) filter[key] = true;
+    return stream.walk(online, [&](const std::string& raw) {
+        if (deserializeJson(item, raw.c_str(), raw.size(), DeserializationOption::Filter(filter))) return false;
         String id = bookId(item["itemId"]);
         const char* title = item["title"] | "";
-        if (id.length() && *title) result.push_back({id, title, item["isChapterLock"] | false,
-                                                    item["realChapterOrder"].as<unsigned>(), item["newArrival"] | false});
+        return !id.length() || !*title || add(FanqieChapter{std::move(id), title, item["isChapterLock"] | false,
+            item["realChapterOrder"].as<unsigned>(), item["newArrival"] | false});
+    }, code);
+}
+
+template<class Add, class Reset>
+bool readCache(fs::FS& fs, const String& path, Add add, Reset reset) {
+    for (const auto& name : {path, String(path + ".bak")}) {
+        auto file = fs.open(name); if (!file) continue;
+        int code=0;
+        if (walkChapters([&](char* p, size_t n){return file.read(reinterpret_cast<uint8_t*>(p), n);}, false, code, add)) return true;
+        reset(); // discard incomplete rows before trying the backup
     }
-    return result;
+    return false;
 }
 
 bool loadJson(fs::FS& storage, const String& path, JsonDocument& json) {
@@ -374,10 +394,9 @@ bool FanqieClient::deleteDownload(const FanqieBook& book) {
 }
 
 bool FanqieClient::storedCatalog(const FanqieBook& book, std::vector<FanqieChapter>& rows) const {
-    JsonDocument json(&jsonMemory);
-    if (!loadJson(*storage_, catalogPath(book), json)) { rows.clear(); return false; }
-    rows = readChapters(json.is<JsonArray>() ? json.as<JsonArrayConst>() : json["chapters"].as<JsonArrayConst>());
-    return !rows.empty();
+    rows.clear();
+    return readCache(*storage_, catalogPath(book), [&](FanqieChapter ch){rows.push_back(std::move(ch)); return true;},
+        [&]{rows.clear();}) && !rows.empty();
 }
 
 bool FanqieClient::readCatalog(const FanqieBook& book, bool offline) {
@@ -646,53 +665,63 @@ bool FanqieClient::uploadProgress(const String& book, const fqprogress::Position
 }
 
 bool FanqieClient::fetchCatalog(const FanqieBook& book, std::vector<FanqieChapter>* lookup) {
-    int http;
-    const String payload = request(String(Host) + "/api/reader/directory/detail?bookId=" + book.id, http, session_);
-    JsonDocument json(&jsonMemory), filter(&jsonMemory);
-    filter["code"] = true;
-    auto item = filter["data"]["chapterListWithVolume"][0][0].to<JsonObject>();
-    item["itemId"] = true;
-    item["title"] = true;
-    item["isChapterLock"] = true;
-    item["realChapterOrder"] = true;
-    if (http != 200 || deserializeJson(json, payload, DeserializationOption::Filter(filter)) || json["code"] != 0) {
-        error_ = serviceError("无法读取章节目录", http, json["code"]);
-        return false;
-    }
-    std::vector<FanqieChapter> list;
-    for (auto volume : json["data"]["chapterListWithVolume"].as<JsonArrayConst>()) {
-        for (auto& chapter : readChapters(volume.as<JsonArrayConst>())) list.push_back(std::move(chapter));
-    }
-    if (list.empty()) { error_ = "没有可读取的章节"; return false; }
-
-    json.clear();
+    const auto trace = [](const char* stage, size_t count) {
+        Serial.printf("Y1 FQ catalog %s rows=%u heap=%u psram=%u largest_psram=%u\n", stage,
+            unsigned(count), unsigned(ESP.getFreeHeap()), unsigned(ESP.getFreePsram()), unsigned(ESP.getMaxAllocPsram()));
+    };
+    trace("start", 0);
     const String path = catalogPath(book);
-    if (!loadJson(*storage_, path, json)) json.clear(); // A partial old cache is rebuilt from the complete online directory.
-    fqserial::CatalogSnapshot previous(json);
-    json.clear();
-    json["title"] = book.title;
-    json["cover"] = book.cover;
-    auto output = json["chapters"].to<JsonArray>();
-    for (auto& chapter : list) {
-        auto row = output.add<JsonObject>();
-        if (previous.pending(strtoull(chapter.id.c_str(), nullptr, 10)) && cached(book, chapter) == Cache::Missing) {
-            chapter.newArrival = true;
-            row["newArrival"] = true;
-        }
-        row["itemId"] = chapter.id;
-        row["title"] = chapter.title;
-        row["isChapterLock"] = chapter.locked;
-        if (chapter.order) row["realChapterOrder"] = chapter.order;
-    }
-    if (json.overflowed() || output.size() != list.size()) { error_ = "目录未能完整保存"; return false; }
-    const size_t length = measureJson(json);
-    auto data = static_cast<char*>(heap_caps_malloc(length + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!data) { error_ = "目录缓存空间不足"; return false; }
-    const bool encoded = serializeJson(json, data, length + 1) == length;
+    fqserial::CatalogSnapshot previous;
+    readCache(*storage_, path, [&](const FanqieChapter& ch){previous.note(strtoull(ch.id.c_str(), nullptr, 10), ch.newArrival); return true;},
+        [&]{previous = {};});
+    previous.finish();
+    std::vector<FanqieChapter> list;
+    int http=-1, code=-1; bool parsed=false;
+    auto parse = [&](auto fill){
+        return walkChapters(fill, true, code, [&](FanqieChapter ch){
+            list.push_back(std::move(ch));
+            if (list.size() % 1000 == 0) { trace("reading", list.size()); delay(1); }
+            return true;
+        });
+    };
     storage_->mkdir(bookDir(book));
-    const bool saved = encoded && saveFile(path, data, length);
-    heap_caps_free(data);
-    if (!saved) { error_ = "目录未能完整保存"; return false; }
+    request(String(Host) + "/api/reader/directory/detail?bookId=" + book.id, http, session_, nullptr, nullptr, nullptr, true,
+        [&](HTTPClient& response){
+            if (response.header("Transfer-Encoding").equalsIgnoreCase("chunked")) {
+                // Decode chunk framing with HTTPClient rather than passing it to the JSON reader.
+                const String tmp = path + ".http";
+                auto out = storage_->open(tmp, FILE_WRITE);
+                const bool ok = out && response.writeToStream(&out) > 0;
+                out.close();
+                if (ok) { auto in = storage_->open(tmp); if (in) parsed = parse([&](char* p,size_t n){return in.read(reinterpret_cast<uint8_t*>(p),n);}); }
+                storage_->remove(tmp);
+            } else if (auto* in = response.getStreamPtr()) {
+                parsed = parse([&](char* p,size_t n)->size_t {
+                    const int avail = in->available();
+                    return in->readBytes(p, avail > 0 ? std::min(n, size_t(avail)) : 1);
+                });
+            }
+        });
+    if (!parsed || list.empty()) { error_ = "无法读取章节目录 (HTTP " + String(http) + ", code " + String(code) + ')'; return false; }
+
+    // Serialize one chapter at a time; batch the small writes to the SD card.
+    File out = storage_->open(path + ".part", FILE_WRITE);
+    auto write = [&](const char* p, size_t n){return out.write(reinterpret_cast<const uint8_t*>(p), n) == n;};
+    fqcatalog::CacheWriter<decltype(write)> writer(write);
+    JsonDocument doc(&jsonMemory);
+    doc["title"] = book.title; doc["cover"] = book.cover;
+    bool written = out && writer.begin(doc);
+    for (auto& chapter : list) {
+        if (!written) break;
+        chapter.newArrival = previous.pending(strtoull(chapter.id.c_str(), nullptr, 10)) && cached(book, chapter) == Cache::Missing;
+        doc.clear(); doc["itemId"] = chapter.id; doc["title"] = chapter.title; doc["isChapterLock"] = chapter.locked;
+        if (chapter.order) doc["realChapterOrder"] = chapter.order;
+        if (chapter.newArrival) doc["newArrival"] = true;
+        written = writer.append(doc);
+    }
+    written = written && writer.finish(); out.close();
+    if (!commitPart(path, written)) return false;
+    trace("saved", list.size());
     ++bookRevision_;
     if (!lookup) {
         chapters_ = std::move(list);
@@ -788,6 +817,11 @@ bool FanqieClient::saveFile(const String& path, const char* data, size_t length)
     File out = storage_->open(part, FILE_WRITE);
     const bool written = out && out.write(reinterpret_cast<const uint8_t*>(data), length) == length;
     out.close();
+    return commitPart(path, written);
+}
+
+bool FanqieClient::commitPart(const String& path, bool written) {
+    const String part = path + ".part";
     // FatFS rename does not replace an existing directory entry.
     if (written) {
         if (!storage_->exists(path)) {

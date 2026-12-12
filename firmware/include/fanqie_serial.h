@@ -34,17 +34,17 @@ inline bool setRangeChapter(unsigned number, unsigned count, bool editingEnd, un
 // An existing chapter can still be waiting for download after an earlier refresh.
 class CatalogSnapshot {
 public:
+    CatalogSnapshot() = default;
+    void note(uint64_t id, bool pending) { if (id) { ids_.push_back(id); if (pending) pending_.push_back(id); } }
+    void finish() { std::sort(ids_.begin(), ids_.end()); std::sort(pending_.begin(), pending_.end()); }
     explicit CatalogSnapshot(const JsonDocument& cache) {
         auto rows = cache.is<JsonArrayConst>() ? cache.as<JsonArrayConst>() : cache["chapters"].as<JsonArrayConst>();
         ids_.reserve(rows.size());
         for (JsonObjectConst row : rows) {
             auto id = row["itemId"].as<uint64_t>();
-            if (!id) continue;
-            ids_.push_back(id);
-            if (row["newArrival"] == true) pending_.push_back(id);
+            note(id, row["newArrival"] == true);
         }
-        std::sort(ids_.begin(), ids_.end());
-        std::sort(pending_.begin(), pending_.end());
+        finish();
     }
 
     bool pending(uint64_t id) const {

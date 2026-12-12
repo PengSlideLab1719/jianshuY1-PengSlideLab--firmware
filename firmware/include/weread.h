@@ -66,6 +66,9 @@ public:
     String cachedBook(const WeReadBook& book) const;
     std::vector<WeReadBook> cachedBooks() const;
     bool deleteDownload(const WeReadBook& book);
+    String serialPath(const WeReadBook& book, const String& cid) const;
+    bool cachedCatalog(const WeReadBook& book, WeReadDetails& details) const;
+    void rememberSerial(const String& path) const;
     bool loadDetails(const WeReadBook& book, WeReadDetails& details);
     bool fetchCover(const WeReadBook& book);
     bool downloadBook(const WeReadBook& book, const WeReadDetails& details, unsigned first, unsigned last,
@@ -95,6 +98,8 @@ public:
     bool pushProgress(const String& path, const WeReadPosition& local);
 
 private:
+    bool refreshCatalog(const String&,WeReadDetails*,bool&);
+    bool downloadUnit(const WeReadBook&, const WeReadDetails&, unsigned, bool, bool, String&);
     Preferences* preferences_ = nullptr;
     fs::FS* storage_ = nullptr;
     std::vector<WeReadBook> books_;

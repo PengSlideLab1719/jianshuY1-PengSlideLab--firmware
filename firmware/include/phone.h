@@ -15,10 +15,12 @@ public:
     void start(uint32_t duration);
     void stop();
     void tick();
+    void onWifiScan(bool (*callback)()) { startWifiScan_ = callback; }
     void notifyHotspot(bool open);
     bool fetch(bool todo, bool messages, unsigned timeoutMs, bool (*interrupt)() = nullptr);
     bool on() const { return active_; }
     bool connected() const { return connected_ && greeted_; }
+    bool linked() const { return connected_; }
     bool bound() const;
     bool transferring() const;
     void onFontSelection(bool (*callback)(const String&)) { selectFont_ = callback; }
@@ -51,6 +53,7 @@ private:
     void closeRead();
     void editRecording(const String& value);
     void notify(BLECharacteristic* characteristic, const String& value);
+    void sendWifiScanResults();
     void notifyBytes(BLECharacteristic* characteristic, const uint8_t* data, size_t size);
     size_t packetCapacity() const;
     void cancelUpload();
@@ -95,5 +98,7 @@ private:
     size_t expectedBytes_ = 0, receivedBytes_ = 0;
     File receiving_;
     String wifiStatus_;
-    bool wifiScanPending_ = false;
+    bool (*startWifiScan_)() = nullptr;
+    bool wifiScanRequested_ = false;
+    bool firstWifiList_ = true;
 };

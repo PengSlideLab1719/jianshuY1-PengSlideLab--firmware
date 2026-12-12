@@ -32,18 +32,30 @@ public:
     void centered(int x, int y, const String& text, int size, int ink = 0, bool bold = false);
     int measure(const String& text, int size) const;
     bool image(File& file, int mode);
-    bool image(const uint8_t* pixels, size_t size);
+    bool image(const uint8_t* pixels, size_t size, bool grayscale = true);
     void readPortraitPixels(int x, int y, int width, int height, uint8_t* colors) const;
     void drawPortraitPixels(int x, int y, int width, int height, const uint8_t* colors);
-    bool refresh(Y1Epd::Refresh mode = Y1Epd::Refresh::Frame, unsigned fullRefreshPages = 0) {
-        return panel_.refresh(mode, fullRefreshPages);
+    bool refresh(Y1Epd::Refresh mode = Y1Epd::Refresh::Frame, unsigned fullRefreshPages = 0,
+                 y1refresh::ReadingPage page = {}) {
+        using Frame = Y1Epd::Frame;
+        const auto frame = y1refresh::screenFrame(Y1Epd::isReading(mode), rawImage_, page);
+        if (panel_.refresh(mode, fullRefreshPages, frame.path, frame.imageForRefresh, frame.pixels)) return true;
+        if (mode == Y1Epd::Refresh::StandbyFull) {
+            return panel_.refresh(mode, fullRefreshPages, Frame::Mono);
+        }
+        // Preserve a pending scheduled/forced refresh if the gray send fails.
+        if (frame.path == Frame::GrayCanvas || (frame.path == Frame::GrayImage && mode == Y1Epd::Refresh::Full)) {
+            return panel_.refresh(mode, fullRefreshPages, Frame::Mono);
+        }
+        return false;
     }
 
 private:
-    void dot(int x, int y, int ink);
+    void dot(int x, int y, int ink, uint8_t coverage = 255);
     Y1Epd& panel_;
     int rotation_ = 0;
     bool inverse_ = false;
+    bool rawImage_ = false;
     uint8_t* customFont_ = nullptr;
     bool useCustom_ = false;
 };

@@ -31,6 +31,7 @@ const SettingSpec settingsSpec[] = {
     {Setting::HomeSpace, "homeSpace", "阅读", "首页默认阅读模式",
         {ReadingModeNames[0], ReadingModeNames[1], ReadingModeNames[2]}, 3, 0},
     {Setting::FullRefresh, "fullRefresh", "墨水屏", "阅读全刷间隔", {"1 页", "5 页", "10 页", "20 页", "30 页", "50 页"}, 6, 3},
+    {Setting::Sunlight, "sunlight", "墨水屏", "抗强光模式", {"关闭", "开启"}, 2, 0},
 };
 const size_t settingsCount = sizeof(settingsSpec) / sizeof(settingsSpec[0]);
 
@@ -94,7 +95,10 @@ String Settings::json() const {
         result += ",\"options\":[";
         for (unsigned index = 0; index < spec.count; ++index) {
             if (index) result += ',';
-            result += jsonString(spec.options[index]);
+            // Remote selectors save immediately, so show the warning before selection.
+            if (spec.key == Setting::Sunlight)
+                result += jsonString(index ? "开启（可能发灰或出现残影）" : "关闭（分场景刷新）");
+            else result += jsonString(spec.options[index]);
         }
         result += "]}";
     }

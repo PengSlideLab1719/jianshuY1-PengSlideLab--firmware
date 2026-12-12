@@ -6,7 +6,8 @@
 enum class Setting : uint8_t {
     Size, Line, Paragraph, Margin, Indent, Alignment, Orientation, Invert, Weight,
     Progress, Hints, FrontFlip, SideFlip, FontScope, Picture, SystemPicture,
-    Sleep, Lock, BleWindow, Remote, ImmersiveLock, Microphone, MicChannel, HomeSpace, FullRefresh, Count
+    Sleep, Lock, BleWindow, Remote, ImmersiveLock, Microphone, MicChannel, HomeSpace, FullRefresh,
+    Sunlight, Count
 };
 
 struct SettingSpec {

@@ -61,7 +61,7 @@
     </nav>
     <form id="upload" hidden>
       <label id="source-label">选择书籍</label>
-      <input id="source" type="file" required aria-labelledby="source-label">
+      <input id="source" type="file" multiple required aria-labelledby="source-label">
       <label id="epub-option" hidden><span><input id="epub-images" type="checkbox"> 优化 EPUB 插图</span></label>
       <button class="primary">发送</button>
     </form>
@@ -77,7 +77,8 @@
       <ul id="gallery-list" hidden></ul>
     </section>
     <form id="image-form" hidden>
-      <label>选择图片 <input id="picture" type="file" accept="image/*" required></label>
+      <label>选择图片 <input id="picture" multiple type="file" accept="image/*" required></label>
+      <small id="batch-pictures"></small>
       <div id="crop" hidden>
         <div class="picture-controls" role="group" aria-label="图片布局">
           <button type="button" data-fit="whole" aria-pressed="false">完整保留</button>
@@ -102,8 +103,10 @@
     </form>
     <button id="clear-wallpaper" type="button" hidden></button>
     <section id="recordings" hidden><h2>录音管理</h2><ul id="recording-list"></ul></section>
+    <div id="exports" hidden><button id="select-all" type="button">全选 / 取消全选</button> <button id="save-batch" type="button">下载选中项（ZIP）</button><a id="save-zip" hidden>保存 ZIP 文件</a></div>
     <form id="settings" hidden></form>
   </div>
+  <p id="batch-file" role="status"></p>
   <progress id="progress" max="100" hidden></progress>
   <p id="status" role="status" aria-live="polite"></p>
 </main>
@@ -212,9 +215,42 @@ function upload(path, file, role, prepared = false, txtToc = false) {
   });
 }
 
+function uniqueTargets(files,nameOf) {
+  const seen=new Set();
+  for(const file of files){const name=nameOf(file.name).toLowerCase();if(seen.has(name)){report('有多个文件将保存为「'+name+'」，请改名后再传',true);return false;}seen.add(name);}
+  return true;
+}
+function markFile(index, files) {
+  select('#batch-file').textContent = `${index+1} / ${files.length} · ${files[index].name}`;
+  progress.value = 0;
+}
+function pickFile(path) {
+  const box = document.createElement('input'); box.type='checkbox'; box.dataset.exportPath=path;
+  box.setAttribute('aria-label','选择 '+path.slice(path.lastIndexOf('/')+1)); return box;
+}
+let zipUrl='';
+function clearZip() {
+  if(zipUrl) URL.revokeObjectURL(zipUrl); zipUrl='';
+  const link=select('#save-zip'); link.hidden=true; link.removeAttribute('href');
+}
+function candidates(){return [...connected.querySelectorAll('[data-export-path]')].filter(b=>!b.closest('[hidden]'));}
+select('#select-all').onclick=()=>{if(busy)return;const boxes=candidates(), value=boxes.some(b=>!b.checked); boxes.forEach(b=>b.checked=value);};
+select('#save-batch').onclick=()=>{
+  const boxes=candidates().filter(b=>b.checked);
+  if(!boxes.length){report('请先勾选文件',true);return;}
+  send(async()=>{
+    clearZip(); if(!window.JSZip) await import('/epub-images.js'); const zip=new window.JSZip();
+    const files=boxes.map(b=>({path:b.dataset.exportPath,name:b.dataset.exportPath.split('/').pop()}));
+    for(const [i,f] of files.entries()) {markFile(i,files);report('正在读取'); const res=await api(endpoint('download',{path:f.path}));zip.file(f.name,await res.blob());}
+    report('正在打包'); const blob=await zip.generateAsync({type:'blob',compression:'STORE'},m=>progress.value=m.percent);
+    const link=select('#save-zip');zipUrl=URL.createObjectURL(blob);link.href=zipUrl;link.download='简书Y1-'+({books:'图书',gallery:'图库',font:'字体',recordings:'录音'}[task])+'.zip';link.hidden=false;link.click();
+    return `已打包 ${files.length} 个文件，如未下载请点“保存 ZIP 文件”`;
+  },'已打包');
+};
 async function send(operation, label) {
   if (busy) return;
   busy = true;
+  const controls=[source,picture,...crop.querySelectorAll('button,select')]; controls.forEach(c=>c.disabled=true); crop.inert=true;
   progress.hidden = false;
   progress.value = 0;
   report(app ? '正在通过 Wi-Fi 发送' : '正在发送');
@@ -224,8 +260,9 @@ async function send(operation, label) {
     report(typeof message === 'string' ? message : label);
   } catch (error) {
     progress.hidden = true;
-    report(error.message, true);
+    report([select('#batch-file').textContent,error.message].filter(Boolean).join('：'), true);
   } finally {
+    controls.forEach(c=>c.disabled=false); crop.inert=false; select('#batch-file').textContent='';
     busy = false;
   }
 }
@@ -421,7 +458,7 @@ async function showManagedFiles(path) {
         changeFiles(() => showManagedFiles(entry), '');
       });
     } else {
-      row.append(file.name + (file.active ? '（使用中）' : ''));
+      row.append(pickFile(entry),file.name + (file.active ? '（使用中）' : ''));
       button.textContent = '删除';
       button.setAttribute('aria-label', '删除 ' + file.name);
       button.addEventListener('click', () => {
@@ -464,7 +501,7 @@ async function showGallery() {
       } catch (error) { report(error.message, true); }
       finally { busy = false; }
     });
-    row.append(name, remove);
+    row.append(pickFile('/Pictures/'+name),name, remove);
     return row;
   });
   const galleryList = select('#gallery-list');
@@ -475,6 +512,7 @@ async function showGallery() {
 
 async function showRecordings() {
   const files = await (await api(endpoint('files', {path: '/Recordings'}))).json();
+  if(task!=='recordings') return;
   const items = files.filter(file => !file.dir && /\.wav$/i.test(file.name)).map(file => {
     const row = document.createElement('li');
     const link = document.createElement('a');
@@ -516,7 +554,7 @@ async function showRecordings() {
       }
     });
     row.classList.add('recording');
-    row.append(link, rename, remove);
+    row.append(pickFile(path),link, rename, remove);
     return row;
   });
   select('#recording-list').replaceChildren(...items);
@@ -562,18 +600,20 @@ async function showSettings() {
 
 async function chooseTask(next) {
   if (busy) return;
-  task = next;
+  task = next; clearZip();
+  select('#exports').hidden=!['books','font','gallery','recordings'].includes(task);
+  picture.value=''; image=null; crop.hidden=true; imageSend.disabled=true; select('#batch-pictures').textContent='';
   progress.hidden = true;
   report('');
   for (const button of document.querySelectorAll('[data-task]')) {
     if (button.dataset.task === task) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  uploadForm.hidden = task !== 'books' && task !== 'font';
-  select('#source-label').textContent = task === 'font' ? '选择 TTF 或 OTF 字体' : '选择 TXT、EPUB、CBZ、PDF 或 MOBI';
-  source.accept = task === 'font' ? '.ttf,.otf,.y1font' : '.txt,.epub,.cbz,.pdf,.mobi';
+  uploadForm.hidden = !['books','font','recordings'].includes(task);
+  select('#source-label').textContent = task === 'recordings' ? '选择 WAV 录音（可多选）' : task === 'font' ? '选择字体（可多选）' : '选择 TXT、EPUB、CBZ、PDF 或 MOBI';
+  source.accept = task === 'recordings' ? '.wav' : task === 'font' ? '.ttf,.otf,.y1font' : '.txt,.epub,.cbz,.pdf,.mobi';
   select('#epub-option').hidden = task !== 'books';
-  source.multiple = task === 'books';
+  source.multiple = true;
   source.value = '';
   imageForm.hidden = !pictureTasks.includes(task);
   if (!imageForm.hidden && image) drawCropSource();
@@ -630,14 +670,17 @@ clearWallpaper.addEventListener('click', () => {
 uploadForm.addEventListener('submit', event => {
   event.preventDefault();
   const font = task === 'font';
-  const {extension} = fileTasks[task];
-  const directory = fileFolder;
+  const recording=task==='recordings';
+  const extension=recording ? /\.wav$/i : fileTasks[task].extension;
+  const directory=recording ? '/Recordings' : fileFolder;
   const files = Array.from(source.files);
+  if (!uniqueTargets(files,n=>font ? n.replace(/\.(ttf|otf)$/i,'.y1font') : n)) return;
   if (files.some(file => !extension.test(file.name))) { report('请选择对应格式的文件', true); return; }
   send(async () => {
     let txtChapters = 0, hasTxt = false;
     const txtIssues = [];
-    for (let file of files) {
+    for (const [i,original] of files.entries()) {
+      markFile(i,files); let file=original;
       if (font && !/\.y1font$/i.test(file.name)) {
         report('正在生成阅读器字形包');
         let fontBake;
@@ -696,16 +739,18 @@ uploadForm.addEventListener('submit', event => {
       }
     }
     source.value = '';
-    await showManagedFiles(directory);
+    if(recording) await showRecordings(); else await showManagedFiles(directory);
     if (hasTxt) {
       const details = txtChapters ? ['已生成 ' + txtChapters + ' 条 TXT 章节目录'] : [];
       details.push(...new Set(txtIssues));
-      return ['书籍已进入书架', ...details].join('，');
+      return [`已上传 ${files.length} 本书`, ...details].join('，');
     }
-  }, font ? '字体已保存，可在阅读器上选择' : '书籍已进入书架');
+    return `已上传 ${files.length} 个${font?'字体':recording?'录音':'书籍'}文件`;
+  }, '发送完成');
 });
 picture.addEventListener('change', () => perform(async () => {
   const file = picture.files[0];
+  select('#batch-pictures').textContent=picture.files.length>1 ? (task==='gallery'?'第一张可调整，其他图片完整保留。':'第一张应用为当前画面，其余图片完整保存到图库。') : '';
   image = null;
   drag = null;
   imageSend.disabled = true;
@@ -744,14 +789,20 @@ for (const button of crop.querySelectorAll('[data-fit]'))
 imageForm.addEventListener('submit', event => {
   event.preventDefault();
   if (!image) return;
-  const packed = drawPictureOutput();
-  const name = picture.files[0].name.replace(/\.[^.]+$/, '') + '.gray';
-  const file = new File([packed], name, {type: 'application/octet-stream'});
-  const role = task === 'gallery' ? '' : task;
-  send(async () => {
-    await upload('/Pictures/' + name, file, role);
-    if (!role) await showGallery();
-  }, role ? '画面已设置' : '已保存到图库');
+  const files=[...picture.files], role=task==='gallery'?'':task;
+  if(!uniqueTargets(role?files.slice(1):files,n=>n.replace(/\.[^.]+$/,'')+'.gray')) return;
+  const first=drawPictureOutput(), saved={image,turns,fitChoice,cropBox};
+  send(async()=>{
+    try {
+      for(const [i,f] of files.entries()) {
+        markFile(i,files); let packed=first;
+        if(i){const address=URL.createObjectURL(f);try {image=new Image();image.src=address;await image.decode();turns=0;fitChoice=true;resetCropBox();packed=drawPictureOutput();} finally {URL.revokeObjectURL(address);}}
+        const name=f.name.replace(/\.[^.]+$/,'')+'.gray'; await upload('/Pictures/'+name,new File([packed],name),i?'':role);
+      }
+    } finally {image=saved.image;turns=saved.turns;fitChoice=saved.fitChoice;resetCropBox();cropBox=saved.cropBox;updatePictureEditor();}
+    if(!role) await showGallery();
+    return role ? (files.length===1?'画面已设置':`画面已设置，另有 ${files.length-1} 张图片已进入图库`) : `已保存 ${files.length} 张图片`;
+  }, '发送完成');
 });
 const offered = new URLSearchParams(location.hash.slice(1)).get('y1session');
 if (offered) history.replaceState(null, '', location.pathname + location.search);

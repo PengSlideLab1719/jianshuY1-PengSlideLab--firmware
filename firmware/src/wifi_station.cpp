@@ -1,10 +1,29 @@
 #include "wifi_station.h"
 #include <algorithm>
 #include <esp_wifi.h>
+#include <esp_heap_caps.h>
 
-namespace { constexpr uint32_t ConnectTimeoutMs = 15000; }
+namespace {
+constexpr uint32_t ConnectTimeoutMs = 15000;
+constexpr uint32_t ScanSettleMs = 200;
+constexpr uint32_t ScanRetryMs = 400;
+constexpr uint32_t ScanTimeoutMs = 12000;
+constexpr uint32_t ScanDrainMs = 1000;
+}
 
 void WifiStation::begin() {
+    WiFi.onEvent([this](arduino_event_id_t event, arduino_event_info_t info) {
+        if (event == ARDUINO_EVENT_WIFI_SCAN_DONE) {
+            // Arduino 2.x has already fetched the AP records before calling us.
+            const auto& done = info.wifi_scan_done;
+            scanApCount_ = done.number;
+            scanStatus_.store(int(done.status));
+        }
+#ifdef Y1_WIFI_DIAG
+        if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+            Serial.printf("Y1WD disconnect reason=%u\n", unsigned(info.wifi_sta_disconnected.reason));
+#endif
+    });
     preferences_.begin("wifi", false);
     load();
     preferredSsid_ = preferences_.getString("preferred", "");
@@ -15,12 +34,12 @@ void WifiStation::begin() {
 
 bool WifiStation::connectKnown() {
     if (connected() || connecting()) return true;
+    if (!scanning()) scanState_ = ScanState::Idle;
     if (std::none_of(std::begin(saved_), std::end(saved_), [](const auto& network) {
         return network.ssid.length();
     })) return false;
 
     triedKnown_ = 0;
-    hasScanResults_ = false;
     tryingKnown_ = true;
     WiFi.setAutoReconnect(false);
     int first = savedSlot(preferredSsid_);
@@ -29,9 +48,8 @@ bool WifiStation::connectKnown() {
         cancelScan();
         if (tryKnown(first)) return true;
     }
-    if (scan()) return true;
-    finishKnown();
-    return false;
+    scan();
+    return true;
 }
 
 bool WifiStation::tryKnown(int slot) {
@@ -53,11 +71,19 @@ void WifiStation::finishKnown() {
     WiFi.setAutoReconnect(true);
 }
 
+void WifiStation::stopScanDriver() {
+    // scan_stop can still post SCAN_DONE. Never free the list while the event task fills it.
+    drainingScan_ = true;
+    scanStoppedAt_ = millis();
+    if (scanStatus_.load() == WIFI_SCAN_RUNNING) esp_wifi_scan_stop();
+}
+
 void WifiStation::cancelScan() {
-    if (!scanning_) return;
-    esp_wifi_scan_stop();
-    WiFi.scanDelete();
-    scanning_ = false;
+    if (!scanning()) return;
+    Serial.println("Y1WD cancelled");
+    if (scanState_ == ScanState::Running) stopScanDriver();
+    scanState_ = ScanState::Idle;
+    if (!tryingKnown_) WiFi.setAutoReconnect(true);
 }
 
 void WifiStation::stop() {
@@ -66,7 +92,7 @@ void WifiStation::stop() {
     connecting_ = false;
     connectingSsid_.clear();
     pendingSave_ = {};
-    if (WiFi.getMode() == WIFI_STA) WiFi.mode(WIFI_OFF);
+    if (WiFi.getMode() & WIFI_STA) WiFi.enableSTA(false);
 }
 
 void WifiStation::load() {
@@ -85,7 +111,7 @@ int WifiStation::savedSlot(const String& ssid) const {
 bool WifiStation::connect(const String& ssid, const String& password) {
     if (!ssid.length()) return false;
     pendingSave_ = {};
-    WiFi.mode(WIFI_STA);
+    if (!WiFi.enableSTA(true)) return false;
     WiFi.disconnect(false, false);
     WiFi.begin(ssid.c_str(), password.c_str());
     connecting_ = true;
@@ -95,12 +121,18 @@ bool WifiStation::connect(const String& ssid, const String& password) {
 }
 
 void WifiStation::tick() {
-    if (scanning_) {
-        const int count = WiFi.scanComplete();
-        if (count == WIFI_SCAN_RUNNING) return;
-        scanning_ = false;
-        collectScanResults(count);
-        if (tryingKnown_ && !tryNextKnown()) finishKnown();
+    if (drainingScan_) {
+        if (scanStatus_.load() != WIFI_SCAN_RUNNING) {
+            WiFi.scanDelete();
+            drainingScan_ = false;
+        } else if (millis() - scanStoppedAt_ >= ScanDrainMs) {
+            // A stopped STA may not deliver SCAN_DONE. Reset only an idle station.
+            if (!connected() && !connecting_ && (WiFi.getMode() & WIFI_STA)) WiFi.enableSTA(false);
+            drainingScan_ = false;
+        }
+    }
+    if (scanning()) {
+        tickScan();
         return;
     }
     if (!connecting_) return;
@@ -118,34 +150,111 @@ void WifiStation::tick() {
     if (millis() - connectStarted_ >= ConnectTimeoutMs) {
         connecting_ = false;
         pendingSave_ = {};
-        WiFi.disconnect(false, false);
-        if (tryingKnown_ && !(hasScanResults_ ? tryNextKnown() : scan())) finishKnown();
+        if (tryingKnown_ && !hasScanResults()) {
+            scan();
+        } else {
+            WiFi.disconnect(false, false);
+            if (tryingKnown_ && !tryNextKnown()) finishKnown();
+        }
     }
 }
 
 String WifiStation::statusText() const {
-    if (scanning_) return "扫描中";
+    if (scanning()) return "扫描中";
     if (connected()) return String("已连接 ") + WiFi.SSID() + "  " + WiFi.localIP().toString();
     if (connecting_) return String("正在连接 ") + connectingSsid_;
     return "未连接 Wi-Fi";
 }
 
 bool WifiStation::startScan() {
-    return !connecting() && scan();
+    if (scanning()) return true;
+    if (connecting()) return false;
+    scan();
+    return true;
 }
 
-bool WifiStation::scan() {
-    if (scanning_) return true;
-    WiFi.mode(WIFI_STA);
+void WifiStation::scan() {
+    if (scanning()) return;
     connectingSsid_.clear();
-    hasScanResults_ = false;
     scanCount_ = 0;
-    scanning_ = WiFi.scanNetworks(true, true) == WIFI_SCAN_RUNNING;
-    return scanning_;
+    scanAttempt_ = 0;
+    Serial.printf("Y1WD begin known=%u mode=%d status=%d\n", unsigned(tryingKnown_), int(WiFi.getMode()), int(WiFi.status()));
+    WiFi.setAutoReconnect(false);
+    queueScan();
+}
+
+void WifiStation::queueScan() {
+    // A connection in progress takes priority over a scan in ESP-IDF.
+    // Stop only an unfinished connection, not a working link or the transfer AP.
+    if ((WiFi.getMode() & WIFI_STA) && !connected()) WiFi.disconnect(false, false);
+    scanState_ = ScanState::Waiting;
+    scanQueuedAt_ = millis();
+}
+
+void WifiStation::tickScan() {
+    int count = WIFI_SCAN_FAILED;
+    if (scanState_ == ScanState::Waiting) {
+        if (drainingScan_ || millis() - scanQueuedAt_ < (scanAttempt_ ? ScanRetryMs : ScanSettleMs)) return;
+        ++scanAttempt_;
+        const bool staReady = WiFi.enableSTA(true);
+        Serial.printf("Y1WD attempt=%u sta=%u waited=%lu\n", scanAttempt_, unsigned(staReady),
+                      static_cast<unsigned long>(millis() - scanQueuedAt_));
+        if (staReady) {
+            // Arduino scanNetworks couples its deadline to per-channel dwell and leaves
+            // home_chan_dwell_time uninitialized in the bundled 2.0.17 core.
+            wifi_scan_config_t config{};
+            config.show_hidden = true;
+            config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+            config.scan_time.active.min = 100;
+            config.scan_time.active.max = scanAttempt_ == 1 ? 180 : 300;
+            config.home_chan_dwell_time = 30;
+            scanStatus_.store(WIFI_SCAN_RUNNING);
+            scanStartedAt_ = millis();
+            const esp_err_t err = esp_wifi_scan_start(&config, false);
+            Serial.printf("Y1WD start err=0x%x name=%s free=%u largest=%u\n", unsigned(err), esp_err_to_name(err),
+                unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+            if (err == ESP_OK) {
+                scanState_ = ScanState::Running;
+                return;
+            }
+        }
+    } else {
+        const int status = scanStatus_.load();
+        if (status == WIFI_SCAN_RUNNING) {
+            if (millis() - scanStartedAt_ < ScanTimeoutMs) return;
+            stopScanDriver();
+            Serial.println("Y1WD timeout");
+        } else {
+            // No polling deadline here: scanComplete only reads the populated Arduino list.
+            count = WiFi.scanComplete();
+            Serial.printf("Y1WD done status=%u aps=%u\n", unsigned(status), unsigned(scanApCount_));
+            if (status != 0 || count < 0 || (scanApCount_ && count == 0)) count = WIFI_SCAN_FAILED;
+            if (count >= 0) collectScanResults(count);
+            WiFi.scanDelete();
+        }
+    }
+    if (count < 0) {
+        Serial.printf("Wi-Fi scan %u: %s failed (%d), mode=%d status=%d internal=%u largest=%u\n", scanAttempt_,
+                      scanState_ == ScanState::Waiting ? "start" : "completion", count,
+                      int(WiFi.getMode()), int(WiFi.status()),
+                      unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                      unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+    }
+    // Give sparse environments a second, longer pass. A valid empty list is not a driver error.
+    if (scanAttempt_ == 1 && !scanCount_) {
+        queueScan();
+        return;
+    }
+    scanFinishedAt_ = millis();
+    scanState_ = count < 0 ? ScanState::Failed : ScanState::Ready;
+    Serial.printf("Y1WD result count=%d visible=%d\n", count, scanCount_);
+    if (tryingKnown_) {
+        if (!tryNextKnown()) finishKnown();
+    } else WiFi.setAutoReconnect(true);
 }
 
 void WifiStation::collectScanResults(int count) {
-    hasScanResults_ = count >= 0;
     const int capacity = sizeof(scanSsids_) / sizeof(*scanSsids_);
     for (bool saved : {true, false}) {
         for (int i = 0; i < count && scanCount_ < capacity; ++i) {
@@ -166,7 +275,6 @@ void WifiStation::collectScanResults(int count) {
             scanRssis_[scanCount_++] = WiFi.RSSI(i);
         }
     }
-    WiFi.scanDelete();
 }
 
 String WifiStation::networkSsid(int index) const {

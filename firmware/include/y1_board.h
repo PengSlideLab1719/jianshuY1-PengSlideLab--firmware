@@ -38,6 +38,7 @@ constexpr int KeyCount = sizeof(Keys) / sizeof(Keys[0]);
 constexpr int PowerKeyIndex = KeyCount - 1; // Active high; other six active low.
 constexpr int Width = 568;
 constexpr int Height = 758;
+constexpr int LumaFrameBytes = Width * Height;
 constexpr int GrayRowBytes = Width / 4;
 constexpr int GrayFrameBytes = GrayRowBytes * Height;
 // Uploaded .gray files contain two packed frames: grayscale, then black-and-white dither.

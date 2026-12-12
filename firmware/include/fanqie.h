@@ -92,5 +92,6 @@ private:
     bool progressRequest(const String& book, fqprogress::Position& result, const char* endpoint, const String& args);
 
     bool finishLogin();
+    bool commitPart(const String& path, bool written);
     bool saveFile(const String& path, const char* data, size_t length);
 };

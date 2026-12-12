@@ -176,7 +176,17 @@ void Phone::stop() {
     commandParts_.clear();
     payloadType_.clear();
     wifiStatus_.clear();
-    wifiScanPending_ = false;
+    wifiScanRequested_ = false;
+    firstWifiList_ = true;
+}
+
+void Phone::sendWifiScanResults() {
+    for (int i = 0; i < station_.networkCount(); ++i) {
+        notify(event_, "wifi network " + String(i) + ' ' +
+            String(station_.networkSaved(i) ? 1 : 0) + ' ' +
+            String(station_.networkRssi(i)) + ' ' + station_.networkSsid(i));
+    }
+    notify(event_, "wifi scan end");
 }
 
 void Phone::notify(BLECharacteristic* characteristic, const String& value) {
@@ -215,31 +225,26 @@ void Phone::notifyHotspot(bool open) {
 void Phone::tick() {
     if (!active_) return;
     if (!connected_) {
-        wifiScanPending_ = false;
         greeted_ = false;
+        wifiScanRequested_ = false;
+        firstWifiList_ = true;
         if (uploading_) cancelUpload();
         if (reading_) closeRead();
         commandParts_.clear();
         payloadType_.clear();
     }
     Packet packet;
+    if (connected() && wifiScanRequested_ && !station_.scanning()) {
+        wifiScanRequested_ = false;
+        if (station_.hasScanResults()) sendWifiScanResults();
+        else notify(event_, "wifi scan error");
+    }
     while (xQueueReceive(queue_, &packet, 0) == pdTRUE) process(packet);
     if (connected()) {
         const String status = station_.statusText();
         if (status != wifiStatus_) {
             wifiStatus_ = status;
             notify(event_, "wifi status " + status);
-        }
-        if (wifiScanPending_ && !station_.scanning()) {
-            wifiScanPending_ = false;
-            if (station_.hasScanResults()) {
-                for (int i = 0; i < station_.networkCount(); ++i) {
-                    notify(event_, "wifi network " + String(i) + ' ' +
-                        String(station_.networkSaved(i) ? 1 : 0) + ' ' +
-                        String(station_.networkRssi(i)) + ' ' + station_.networkSsid(i));
-                }
-                notify(event_, "wifi scan end");
-            } else notify(event_, "wifi scan error");
         }
     }
     if (lockOnly_) {
@@ -521,8 +526,14 @@ void Phone::processCommand(const String& value) {
     }
     if (!lockOnly_ && value == "wifi scan") {
         notify(event_, "wifi scan begin");
-        wifiScanPending_ = station_.startScan();
-        if (!wifiScanPending_) notify(event_, "wifi scan error");
+        // Use the list just shown on the reader once. Explicit refresh requests
+        // share the station scan, without tearing down an active BLE connection.
+        const bool reuse = firstWifiList_ && station_.recentScan();
+        firstWifiList_ = false;
+        if (reuse) sendWifiScanResults();
+        else if (station_.scanning()) wifiScanRequested_ = true;
+        else if (startWifiScan_ && startWifiScan_()) wifiScanRequested_ = true;
+        else notify(event_, "wifi scan error");
         return;
     }
     if (!lockOnly_ && value == "wifi status") {

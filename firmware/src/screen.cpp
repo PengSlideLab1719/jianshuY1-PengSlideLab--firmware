@@ -332,12 +332,6 @@ bool initBuiltIn() {
     return builtInReady;
 }
 
-int composite(int ink, uint8_t coverage) {
-    const uint8_t codes[] = {1, 3, 2, 0};
-    const uint8_t darkness[] = {3, 0, 2, 1};
-    return codes[(darkness[ink] * coverage + 127) / 255];
-}
-
 const uint8_t* record(uint32_t ch) {
     static const uint8_t emptyGlyph[33]{};
     const uint8_t* font = loadUnifont();
@@ -465,18 +459,21 @@ void Screen::layout(int rotation, bool inverse) {
     inverse_ = inverse;
 }
 
-void Screen::clear() { panel_.clear(inverse_ ? 0 : 1); }
+void Screen::clear() {
+    rawImage_ = false;
+    panel_.clear(inverse_ ? 0 : 1);
+}
 
-void Screen::dot(int x, int y, int ink) {
+void Screen::dot(int x, int y, int ink, uint8_t coverage) {
     if (inverse_) {
         const int inverted[] = {1, 0, 3, 2};
         ink = inverted[ink];
     }
     switch (rotation_) {
-        case 1: panel_.pixel(y, y1hw::Height - 1 - x, ink); break;
-        case 2: panel_.pixel(y1hw::Width - 1 - x, y1hw::Height - 1 - y, ink); break;
-        case 3: panel_.pixel(y1hw::Width - 1 - y, x, ink); break;
-        default: panel_.pixel(x, y, ink); break;
+        case 1: panel_.pixel(y, y1hw::Height - 1 - x, ink, coverage); break;
+        case 2: panel_.pixel(y1hw::Width - 1 - x, y1hw::Height - 1 - y, ink, coverage); break;
+        case 3: panel_.pixel(y1hw::Width - 1 - y, x, ink, coverage); break;
+        default: panel_.pixel(x, y, ink, coverage); break;
     }
 }
 
@@ -502,13 +499,13 @@ void Screen::glyph(int x, int y, uint32_t ch, int size, int ink, bool bold) {
         for (int row = 0; row < height; ++row) {
             const int sourceRow = scaled ? row * sourceHeight / height : row;
             const auto* bitmapRow = packed.bitmap + sourceRow * rowBytes;
+            uint8_t previous = 0;
             for (int col = 0; col < width; ++col) {
                 const int sourceCol = scaled ? col * sourceWidth / width : col;
                 const uint8_t value = (bitmapRow[sourceCol / 4] >> (6 - (sourceCol % 4) * 2)) & 3;
-                if (value) {
-                    dot(x + left + col, y + top + row, composite(ink, value * 85));
-                    if (bold && col + 1 < width) dot(x + left + col + 1, y + top + row, composite(ink, value * 85));
-                }
+                const uint8_t coverage = bold ? max(value, previous) : value;
+                if (coverage) dot(x + left + col, y + top + row, ink, coverage * 85);
+                previous = value;
             }
         }
         return;
@@ -547,7 +544,7 @@ void Screen::glyph(int x, int y, uint32_t ch, int size, int ink, bool bold) {
                 const auto* coverage = mask->coverage + row * MaxGlyphSize;
                 for (int col = 0; col < mask->width; ++col) {
                     const uint8_t opacity = bold && col > 0 ? max(coverage[col], coverage[col - 1]) : coverage[col];
-                    if (opacity >= 43) dot(x + mask->left + col, baseline + mask->top + row, composite(ink, opacity));
+                    if (opacity) dot(x + mask->left + col, baseline + mask->top + row, ink, opacity);
                 }
             }
             return;
@@ -598,11 +595,14 @@ bool Screen::image(File& file, int mode) {
     const bool ok = file.read(bytes, y1hw::GrayFrameBytes) == y1hw::GrayFrameBytes &&
         panel_.load(bytes, y1hw::GrayFrameBytes);
     free(bytes);
+    if (ok) rawImage_ = mode == 0;
     return ok;
 }
 
-bool Screen::image(const uint8_t* pixels, size_t size) {
-    return panel_.load(pixels, size);
+bool Screen::image(const uint8_t* pixels, size_t size, bool grayscale) {
+    if (!panel_.load(pixels, size)) return false;
+    rawImage_ = grayscale;
+    return true;
 }
 
 void Screen::readPortraitPixels(int x, int y, int width, int height, uint8_t* colors) const {
