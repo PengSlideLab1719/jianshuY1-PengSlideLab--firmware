@@ -6,7 +6,7 @@
 
 class Y1Epd {
 public:
-    enum class Refresh { Frame, Full, ReaderTurn, ReaderRedraw, ReaderFull, LockNotice, StandbyFull, LockFull };
+    enum class Refresh { Frame, Full, ReaderTurn, ReaderRedraw, ReaderFull, LockNotice, StandbyFull };
     using Frame = y1refresh::Frame;
     using Pixels = y1refresh::Pixels;
     static constexpr bool isReading(Refresh mode) {
@@ -49,7 +49,7 @@ private:
     void endData();
     void reset();
     bool ready(const char* phase, uint32_t timeoutMs, bool expectBusy = false);
-    bool powerOff(bool sleepPanel, bool lockFrame = false);
+    bool powerOff(bool sleepPanel);
 #ifdef Y1_LOCK_TRACE
     bool lockTrace_ = false;
     bool traceBusy(const char* phase, uint32_t timeoutMs);

@@ -258,7 +258,6 @@ bool flashOk = false;
 bool dirty = true;
 uint32_t lastInput = 0;
 PowerClicks powerClicks;
-bool manualLockRequested = false;
 uint32_t lockPollStarted = 0;
 uint32_t remotePairStarted = 0;
 String serialCommand;
@@ -2898,8 +2897,8 @@ void drawStandby(const char* path, const char* fallback, Standby state = Standby
     if (path && cardOk) image = SD.open(path);
     paintStandby(image, fallback, state, state == Standby::Off && path);
     if (showOpeningBook) openingBookNotice();
-    if (clean && state != Standby::Off) screen.refreshLockFrame();
-    else screen.refresh(clean ? Y1Epd::Refresh::StandbyFull : Y1Epd::Refresh::Full);
+    const auto refresh = clean ? Y1Epd::Refresh::StandbyFull : Y1Epd::Refresh::Full;
+    screen.refresh(refresh);
 }
 
 void waitForPowerRelease() {
@@ -3076,8 +3075,7 @@ void paintLock(const String& todo, const String& messages, bool showOpeningBook 
     }
     standbyHints(Standby::Lock);
     if (showOpeningBook) openingBookNotice();
-    if (clean) screen.refreshLockFrame();
-    else screen.refresh(Y1Epd::Refresh::Full);
+    screen.refresh(clean ? Y1Epd::Refresh::StandbyFull : Y1Epd::Refresh::Full);
 }
 
 void refreshLock() {
@@ -3099,7 +3097,9 @@ void refreshLock() {
     paintLock(todo, currentMessages, false, true);
 }
 
-void lock() {
+void lock(const char* trigger) {
+    Serial.printf("Y1 lock start trigger=%s page=%d sunlight=%u dirty=%u\n",
+                  trigger, int(page), unsigned(settings.get(Setting::Sunlight)), unsigned(dirty));
     wrSource.clear(); wrChecked.clear(); wrAdvance=false;
     if(wereadJobActive && wereadJob==WeReadJob::Neighbor) weread.cancelOperation();
     locking = true;
@@ -4553,17 +4553,14 @@ void handle(const Event& event) {
         const auto action = event.held ? powerClicks.hold() : event.down ?
             powerClicks.press(event.sampledAt) : powerClicks.release(event.sampledAt);
         switch (action) {
-            case PowerClicks::Action::Lock: manualLockRequested = true; break;
+            case PowerClicks::Action::Lock: lock("manual"); break;
             case PowerClicks::Action::Confirm: handle({Key::Two, false, false, 0}); break;
             case PowerClicks::Action::PowerOff: showDialog(Dialog::PowerOff); break;
             case PowerClicks::Action::None: break;
         }
         return;
     }
-    if (powerClicks.flush() == PowerClicks::Action::Lock) {
-        manualLockRequested = true;
-        return;
-    }
+    if (powerClicks.flush() == PowerClicks::Action::Lock) lock("manual");
     const bool front = event.key == Key::Three || event.key == Key::Four;
     int direction = event.key == Key::Three || event.key == Key::Up ? -1 : 1;
     if (dialog != Dialog::None) {
@@ -5238,22 +5235,17 @@ void loop() {
     if (recorder.finished() && (dialog == Dialog::None || dialog == Dialog::RecorderMenu)) finishRecording();
     if (isWeReadOnlineShelf(page) && !wifiStation.connected()) enter(Page::WeReadShelf);
     Event event;
-    while (!manualLockRequested && xQueueReceive(keys, &event, 0) == pdTRUE) handle(event);
-    if (powerClicks.expire(millis()) == PowerClicks::Action::Lock) manualLockRequested = true;
-    // Both lock triggers take the same path, before rendering or idling the panel.
+    while (!locking && xQueueReceive(keys, &event, 0) == pdTRUE) handle(event);
+    if (powerClicks.expire(millis()) == PowerClicks::Action::Lock) lock("manual");
+    if (locking) return;
     const auto idle = LockMinutes[settings.get(Setting::Sleep)] * 60000;
     const bool waitingForQr = (page == Page::WeReadLogin && weread.state() == WeReadClient::State::Login) ||
         (page == Page::FanqieLogin && fanqieQrSize);
     const bool automaticLockDue = idle && page != Page::Transfer && !firmwareCheckActive && !firmwareWaitingForWifi &&
         !waitingForQr && !wereadJobActive && !fanqieJobActive && !fanqieCoverBusy && !recorder.recording() &&
         !phone.transferring() && millis() - lastInput >= idle;
-    if (manualLockRequested || automaticLockDue) {
-        const bool sunlight = settings.get(Setting::Sunlight);
-        epd.setSunlightMode(sunlight);
-        Serial.printf("Y1 lock start trigger=%s page=%d sunlight=%u dirty=%u\n",
-                      manualLockRequested ? "manual" : "idle", int(page), unsigned(sunlight), unsigned(dirty));
-        manualLockRequested = false;
-        lock();
+    if (automaticLockDue) {
+        lock("idle");
         return;
     }
     releaseUnusedOnlineCatalogs();

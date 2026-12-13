@@ -5,7 +5,6 @@
 
 namespace {
 constexpr uint32_t PanelHoldMs = 650;
-constexpr uint32_t LockSettleMs = 20;
 
 // Five columns per glyph; bit 0 is the top pixel.
 const char Alphabet[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:-_/";
@@ -97,7 +96,7 @@ void Y1Epd::reset() {
 
 bool Y1Epd::ready(const char* phase, uint32_t timeoutMs, bool expectBusy) {
     const uint32_t started = millis();
-    if (expectBusy) {
+    if (sunlightMode_ && expectBusy) {
         while (digitalRead(y1hw::EpdBusy) == HIGH) {
             if (millis() - started >= 100) {
                 Serial.printf("EPD: %s did not assert BUSY\n", phase);
@@ -170,7 +169,7 @@ void Y1Epd::initialize(uint8_t waveform) {
     ready("init", y1refresh::InitBusyMs);
 }
 
-bool Y1Epd::powerOff(bool sleepPanel, bool lockFrame) {
+bool Y1Epd::powerOff(bool sleepPanel) {
     if (!powered_) return true;
     const uint8_t zero = 0;
     command(0x02, &zero, 1);
@@ -178,9 +177,9 @@ bool Y1Epd::powerOff(bool sleepPanel, bool lockFrame) {
 #ifdef Y1_LOCK_TRACE
     if (lockTrace_) return traceBusy("POF", y1refresh::PowerBusyMs);
 #endif
-    // Lock waits for the actual BUSY cycle, including a delayed falling edge.
-    if (sunlightMode_ && !lockFrame) delay(5);
-    if (!ready("power off", y1refresh::PowerBusyMs, lockFrame)) {
+    // Only the sunlight profile adds a settling delay and panel deep sleep.
+    if (sunlightMode_) delay(5);
+    if (!ready("power off", y1refresh::PowerBusyMs)) {
         initialized_ = displayedValid_ = false;
         return false;
     }
@@ -295,8 +294,7 @@ bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages, Frame format, bool 
     const bool reading = isReading(mode);
     const bool turnedPage = mode == Refresh::ReaderTurn;
     const bool systemUpdate = mode == Refresh::Frame;
-    const bool lockFrame = mode == Refresh::LockFull;
-    const bool standby = mode == Refresh::StandbyFull || lockFrame;
+    const bool standby = mode == Refresh::StandbyFull;
     const bool requestedFull = mode == Refresh::Full || mode == Refresh::ReaderFull || standby;
     const bool monoPath = y1refresh::monoPath(format);
     const bool mono = y1refresh::encodeMono(format, pixels);
@@ -333,7 +331,7 @@ bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages, Frame format, bool 
 #ifdef Y1_LOCK_TRACE
         if (standby && lockTrace_) return traceBusy(phase, timeoutMs);
 #endif
-        return ready(phase, timeoutMs, expectBusy && (lockFrame || sunlightMode_));
+        return ready(phase, timeoutMs, expectBusy);
     };
     const auto push = [&](uint8_t waveform, unsigned passes, bool white, bool resetDirect) {
         if (!initialized_ || !powered_ || waveform_ != waveform || resetDirect) {
@@ -357,14 +355,8 @@ bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages, Frame format, bool 
         return true;
     };
 
-    // Start both lock triggers with HV off. A sleeping panel is already off;
-    // don't send it another POF. The next push must reset and initialize it.
-    if (lockFrame) {
-        if (!powerOff(false, true)) return false;
-        delay(LockSettleMs);
-        Serial.printf("EPD: lock power settled %lu ms\n", static_cast<unsigned long>(LockSettleMs));
-    }
-    // Keep power between the two lock frames. Only raw images bypass POF.
+    // System: target GC. Standby: white GC then target GC, keeping panel power
+    // between them. Reader: white GC then switch to DU for the target.
     if ((whiteBefore && !push(y1refresh::Gc, plan.passes, true, rawImage)) ||
         !push(targetWaveform, targetPasses, false, rawImage && !whiteBefore)) {
         powerOff(false);
@@ -392,7 +384,7 @@ bool Y1Epd::refresh(Refresh mode, unsigned fullRefreshPages, Frame format, bool 
 #endif
     if (keepPowered) {
         if (sunlightMode_) refreshedAt_ = millis();
-    } else if (!powerOff(sunlightMode_, lockFrame)) return false;
+    } else if (!powerDown()) return false;
     if (monoPath && full) hasMonoGc_ = true;
     displayedValid_ = monoPath && displayed_;
     if (displayedValid_) {
