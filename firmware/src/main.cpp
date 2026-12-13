@@ -640,6 +640,16 @@ void requestWeReadDownload() {
     requestWeReadJob(WeReadJob::Download);
 }
 
+const char* weReadCatalogMessage(WeReadCatalogIssue issue) {
+    switch (issue) {
+        case WeReadCatalogIssue::TooLarge: return "目录过大，无法加载";
+        case WeReadCatalogIssue::NoMemory: return "内存不足，无法加载目录";
+        case WeReadCatalogIssue::Storage: return "目录保存失败，请检查 SD 卡";
+        case WeReadCatalogIssue::Invalid: return "微信目录数据不完整，请重试";
+        default: return "获取微信读书章节目录失败";
+    }
+}
+
 bool canCancelWeReadDownload() {
     return wereadJob == WeReadJob::Chapter || wereadJob == WeReadJob::Download || wereadJob == WeReadJob::DownloadCatalog;
 }
@@ -2425,7 +2435,10 @@ void render(bool fullRefresh = false) {
             screen.bookLabel(164, 149, wereadSelectedBook.author, 19, screen.width() - 199);
             {
                 String summary;
-                if (!wrCatalog->chapterIds.empty()) summary = String(wrCatalog->chapterIds.size()) + " 章";
+                if (!wrCatalog->chapterIds.empty()) {
+                    summary = String(wrCatalog->chapterIds.size()) + " 章";
+                    if (wrCatalog->catalogFromCache) summary += " · 缓存";
+                }
                 const char* trial = weread.hasPreview(wereadSelectedBook) ? "试读版" :
                     (wrCatalog->trialOnly ? "仅可试读" : "");
                 if (*trial) {
@@ -2438,7 +2451,7 @@ void render(bool fullRefresh = false) {
             hints("返回", "确认", "上一项", "下一项");
             break;
         case Page::WeReadRange:
-            title("微信读书 · 章节目录");
+            title(wrCatalog->catalogFromCache ? "微信读书 · 缓存目录" : "微信读书 · 章节目录");
             list(128);
             hints("返回", "选择", "上一项", "下一项");
             break;
@@ -3978,7 +3991,7 @@ void confirm() {
             else if (selection >= 6 && (!weread.hasSession() || wrCatalog->sessionExpired || wrCatalog->chapterIds.empty())) {
                 requestWeReadJob(WeReadJob::Details);
             } else if (wrCatalog->chapterIds.empty()) {
-                message = "获取微信读书章节目录失败";
+                message = weReadCatalogMessage(wrCatalog->catalogIssue);
                 dirty = true;
             } else if (selection == 2 || selection == 3) {
                 wereadPickingLast = selection == 3;
@@ -5049,13 +5062,16 @@ void loop() {
                     if (wereadJob == WeReadJob::Details) {
                         enter(Page::WeReadDetail, weread.hasCache(wereadSelectedBook) ? 0 : 6);
                         if (weread.sessionExpired()) message = weread.statusText();
+                        else if (wrCatalog->catalogFromCache) message = "未能刷新，正在使用缓存目录";
+                        else if (wrCatalog->chapterIds.empty()) message = weReadCatalogMessage(wrCatalog->catalogIssue);
                     } else if (wereadJobSucceeded && !wrCatalog->sessionExpired && !wrCatalog->chapterIds.empty()) {
-                        enter(Page::WeReadRange,1);
+                        enter(Page::WeReadRange, 1);
+                        if (wrCatalog->catalogFromCache) message = "未能刷新，正在使用缓存目录";
                     } else {
                         returnFromWeReadDownload();
                         if (weread.cancelled()) message = "已取消下载";
                         else if (wrCatalog->sessionExpired) message = weread.statusText();
-                        else message = "获取微信读书章节目录失败";
+                        else message = weReadCatalogMessage(wrCatalog->catalogIssue);
                     }
                     break;
                 case WeReadJob::Chapter:

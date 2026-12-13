@@ -3,9 +3,14 @@
 #include "fanqie_catalog_stream.h"
 #include <CrossMuxProgress.h>
 #include <memory>
+#include <new>
+#include <esp_heap_caps.h>
 #include <cJSON.h>
 #include "archive.h"
 #include "screen.h"
+#include "y1_board.h"
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <HTTPClient.h>
 #include <MD5Builder.h>
@@ -80,6 +85,103 @@ private:
     File& file_;
     const WeReadClient& client_;
     size_t remaining_;
+};
+
+// Keep TLS and SD writes in separate phases. Small PSRAM blocks keep long
+// catalogs out of internal RAM and avoid reallocating the entire response.
+class CatalogSink : public Stream {
+public:
+    explicit CatalogSink(const WeReadClient& client) : client_(client) {}
+    ~CatalogSink() override { clear(); }
+    size_t written() const { return written_; }
+    WeReadCatalogIssue issue() const { return issue_; }
+    bool acceptsLength(int length) {
+        if (length <= int(MaxBytes)) return true;
+        issue_ = WeReadCatalogIssue::TooLarge;
+        return false;
+    }
+    void onlyErrorPrefix() { prefixOnly_ = true; }
+    String prefix() const {
+        if (prefixOnly_) return String(errorPrefix_, prefixUsed_);
+        return head_ ? String(reinterpret_cast<const char*>(head_->bytes), std::min(head_->used, sizeof(errorPrefix_))) : String();
+    }
+    void clear() {
+        while (head_) {
+            Block* next = head_->next;
+            heap_caps_free(head_);
+            head_ = next;
+        }
+        tail_ = nullptr;
+        written_ = 0;
+    }
+    using Print::write;
+    size_t write(uint8_t byte) override { return write(&byte, 1); }
+    size_t write(const uint8_t* bytes, size_t size) override {
+        if (client_.cancelled() || issue_ != WeReadCatalogIssue::None) return 0;
+        if (prefixOnly_) {
+            const size_t accepted = std::min(size, sizeof(errorPrefix_) - prefixUsed_);
+            memcpy(errorPrefix_ + prefixUsed_, bytes, accepted);
+            prefixUsed_ += accepted;
+            return accepted;
+        }
+        if (size > MaxBytes - written_) {
+            issue_ = WeReadCatalogIssue::TooLarge;
+            return 0;
+        }
+        size_t accepted = 0;
+        while (accepted < size) {
+            if (!tail_ || tail_->used == BlockBytes) {
+                auto* next = static_cast<Block*>(heap_caps_malloc(sizeof(Block), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (!next) {
+                    issue_ = WeReadCatalogIssue::NoMemory;
+                    break;
+                }
+                next->next = nullptr;
+                next->used = 0;
+                if (tail_) tail_->next = next;
+                else head_ = next;
+                tail_ = next;
+            }
+            const size_t n = std::min(size - accepted, BlockBytes - tail_->used);
+            memcpy(tail_->bytes + tail_->used, bytes + accepted, n);
+            tail_->used += n;
+            accepted += n;
+            written_ += n;
+        }
+        return accepted;
+    }
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    bool persist(const String& path) const {
+        const String mounted = String(y1hw::SdMountPath) + path;
+        const int fd = ::open(mounted.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) {
+            Serial.printf("Y1 WR catalog storage open errno=%d\n", errno);
+            return false;
+        }
+        int writeError = 0;
+        for (auto* block = head_; block && !client_.cancelled(); block = block->next) {
+            const ssize_t count = ::write(fd, block->bytes, block->used);
+            if (count != ssize_t(block->used)) { writeError = count < 0 ? errno : EIO; break; }
+        }
+        const int syncError = !writeError && !client_.cancelled() && ::fsync(fd) != 0 ? errno : 0;
+        const int closeError = ::close(fd) != 0 ? errno : 0;
+        Serial.printf("Y1 WR catalog file write_errno=%d sync_errno=%d close_errno=%d\n", writeError, syncError, closeError);
+        return !writeError && !syncError && !closeError && !client_.cancelled();
+    }
+private:
+    static constexpr size_t BlockBytes = 8192;
+    static constexpr size_t MaxBytes = 2 * 1024 * 1024;
+    struct Block { Block* next; size_t used; uint8_t bytes[BlockBytes]; };
+    const WeReadClient& client_;
+    Block* head_ = nullptr;
+    Block* tail_ = nullptr;
+    size_t written_ = 0;
+    WeReadCatalogIssue issue_ = WeReadCatalogIssue::None;
+    bool prefixOnly_ = false;
+    size_t prefixUsed_ = 0;
+    char errorPrefix_[512];
 };
 
 String jsonStringAt(const String& json, size_t& at) {
@@ -638,7 +740,7 @@ String requestWeRead(const char* method, const String& path, const String& body,
                      const String& cookie, uint16_t timeout, int& code, const String& referer = String(),
                      String* refreshToken = nullptr, Preferences* preferences = nullptr, String* skey = nullptr,
                      WeReadTlsClient* session = nullptr, HTTPClient* sessionHttp = nullptr,
-                     ReaderPageSink* readerPage = nullptr, DownloadSink* catalogSink = nullptr) {
+                     ReaderPageSink* readerPage = nullptr, CatalogSink* catalogSink = nullptr) {
     WeReadTlsClient owned;
     auto& client = session ? *session : owned;
     HTTPClient ownedHttp;
@@ -677,9 +779,17 @@ String requestWeRead(const char* method, const String& path, const String& body,
     updateCookie("wr_skey=", "wrSkey", skey);
     String response;
     if (catalogSink) {
-        if(code==200) {
-            int n=http.writeToStream(catalogSink); if(n<=0 || (http.getSize()>=0 && n!=http.getSize())) code=-1;
+        const int expected = http.getSize();
+        int received = 0;
+        if (code == 200 && catalogSink->acceptsLength(expected)) received = http.writeToStream(catalogSink);
+        else if (code >= 400 && code != 401 && code != 403) {
+            // Only the error prefix is needed, not an unbounded HTTP error body.
+            catalogSink->onlyErrorPrefix();
+            http.writeToStream(catalogSink);
         }
+        Serial.printf("Y1 WR catalog stream http=%d expected=%d received=%d\n", code, expected, received);
+        if (code == 200 && (received <= 0 || (expected >= 0 && received != expected))) code = -1;
+        response = catalogSink->prefix();
     } else if (readerPage && code == 200) {
         const int received = http.writeToStream(readerPage);
         if (received < 0) http.setReuse(false);
@@ -1259,20 +1369,42 @@ bool WeReadClient::deleteDownload(const WeReadBook& book) {
 }
 
 template <class Visitor>
-bool visitChapters(File& file, Visitor visit) {
-    auto fill=[&](char* buf,size_t size){return file.read(reinterpret_cast<uint8_t*>(buf),size);};
-    fqcatalog::Reader<decltype(fill)> rows(fill);
-    unsigned count=0;
-    return rows.walkWeRead([&](const std::string& raw){
-        if ((++count & 255U)==0) delay(1);
-        String object(raw.c_str()); auto uid=idField(object,"chapterUid");
-        return uid.length() && visit(uid,object);
-    });
+bool visitChapters(File& file, Visitor visit, bool* outOfMemory = nullptr, const WeReadClient* operation = nullptr) {
+    bool ok = false;
+    unsigned count = 0;
+    if (outOfMemory) *outOfMemory = false;
+    try {
+        auto fill = [&](char* buf, size_t size) -> size_t {
+            if (operation && operation->cancelled()) return 0;
+            return file.read(reinterpret_cast<uint8_t*>(buf), size);
+        };
+        fqcatalog::Reader<decltype(fill)> rows(fill);
+        ok = rows.walkWeRead([&](const std::string& raw) {
+            if ((++count & 255U) == 0) delay(1);
+            String object(raw.c_str());
+            if (object.isEmpty()) throw std::bad_alloc();
+            const String uid = idField(object, "chapterUid");
+            return uid.length() && visit(uid, object);
+        });
+    } catch (const std::bad_alloc&) {
+        if (outOfMemory) *outOfMemory = true;
+        Serial.printf("Y1 WR catalog parse ran out of memory at row=%u\n", count);
+    }
+    if (operation && operation->cancelled()) ok = false;
+    if (outOfMemory) Serial.printf("Y1 WR catalog parse ok=%u rows=%u\n", unsigned(ok), count);
+    return ok;
 }
 
-bool parseChapters(File& json, WeReadDetails& details) {
+void releaseChapters(WeReadDetails& details) {
+    decltype(details.chapterIds){}.swap(details.chapterIds);
+    decltype(details.chapterTitles){}.swap(details.chapterTitles);
+    decltype(details.chapterPaid){}.swap(details.chapterPaid);
+}
+
+bool parseChapters(File& json, WeReadDetails& details, bool& outOfMemory, const WeReadClient* operation = nullptr) {
+    outOfMemory = false;
     if (!json) return false;
-    bool ok=visitChapters(json, [&](const String& chapterId, const String& object) {
+    const bool ok = visitChapters(json, [&](const String& chapterId, const String& object) {
         details.chapterIds.emplace_back(chapterId.c_str());
         details.chapterTitles.emplace_back(stringField(object, "title").c_str());
         const int priceAt = fieldOffset(object, "price");
@@ -1281,16 +1413,8 @@ bool parseChapters(File& json, WeReadDetails& details) {
         // A book sold as a whole can have chapter price -1 and paid 0.
         details.chapterPaid.push_back(boolField(object, "paid") || strtof(price, nullptr) != 0);
         return true;
-    });
-    if (!ok) {
-        decltype(details.chapterIds){}.swap(details.chapterIds);
-        decltype(details.chapterTitles){}.swap(details.chapterTitles);
-        decltype(details.chapterPaid){}.swap(details.chapterPaid);
-    } else if (!details.chapterIds.empty()) {
-        constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-        Serial.printf("Y1 WR catalog rows=%u internal=%u largest=%u\n", unsigned(details.chapterIds.size()),
-            unsigned(heap_caps_get_free_size(caps)), unsigned(heap_caps_get_largest_free_block(caps)));
-    }
+    }, &outOfMemory, operation);
+    if (!ok) releaseChapters(details);
     return ok && !details.chapterIds.empty();
 }
 
@@ -1299,12 +1423,12 @@ ChapterWords chapterWords(fs::FS& storage, const String& path, const String& cha
     ChapterWords words;
     const String id = path.substring(path.lastIndexOf('/') + 1, path.lastIndexOf('.'));
     File catalog = storage.open("/WeRead/." + id + ".catalog");
-    if (catalog) visitChapters(catalog, [&](const String& uid, const String& record) {
+    if (catalog && !visitChapters(catalog, [&](const String& uid, const String& record) {
         const uint32_t count = numberField(record, "wordCount");
         if (uid == chapterId) { words.before = words.total; words.count = count; }
         words.total += count;
         return true;
-    });
+    })) return {};
     return words;
 }
 }
@@ -2030,7 +2154,7 @@ bool WeReadClient::pushProgressOnce(const String& path, const WeReadPosition& lo
         const bool indexed = catalog && catalogChapterIndex(catalog, chapterUid, chapterIndex);
         catalog.close();
         if (!indexed) {
-            if(!refreshCatalog(bookId,nullptr,expired)) return false;
+            if (refreshCatalog(bookId, nullptr, expired) != WeReadCatalogIssue::None) return false;
             catalog=storage_->open(path);
             if(!catalog || !catalogChapterIndex(catalog,chapterUid,chapterIndex)) {
                 status_="本机章节无法对应微信读书目录"; return false;
@@ -2116,23 +2240,56 @@ String WeReadClient::fetchBookInfo(const WeReadBook& book) {
     return code == 200 && !sessionExpired_ ? info : String();
 }
 
-bool WeReadClient::refreshCatalog(const String& bookId,WeReadDetails* details,bool& expired) {
-    const String path="/WeRead/."+bookId+".catalog", tmp=path+".part", old=path+".old";
-    if(!storage_->exists(path) && storage_->exists(old)) storage_->rename(old,path);
-    File f=storage_->open(tmp,FILE_WRITE); if(!f) return false;
-    DownloadSink sink(f,*this); int code=0;
-    requestWeRead("POST","/web/book/chapterInfos","{\"bookIds\":[\""+bookId+"\"]}",cookieHeader(vid_,skey_,refreshToken_),12000,code,{},&refreshToken_,preferences_,&skey_,nullptr,nullptr,nullptr,&sink);
-    f.close(); f=storage_->open(tmp); String prefix;
-    if(f){char head[513];size_t n=f.read(reinterpret_cast<uint8_t*>(head),512);head[n<=512?n:0]=0;prefix=head;f.seek(0);}
-    expired=requiresLogin(code,prefix);
-    const bool ok=!cancelled() && code==200 && !expired && f && (details?parseChapters(f,*details):visitChapters(f,[](const String&,const String&){return true;}));
+WeReadCatalogIssue WeReadClient::refreshCatalog(const String& bookId, WeReadDetails* details, bool& expired) {
+    using Issue = WeReadCatalogIssue;
+    const String path = "/WeRead/." + bookId + ".catalog", tmp = path + ".part", old = path + ".old";
+    expired = false;
+    if (!storage_->exists(path) && storage_->exists(old) && !storage_->rename(old, path)) return Issue::Storage;
+
+    CatalogSink sink(*this);
+    int code = 0;
+    const String prefix = requestWeRead("POST", "/web/book/chapterInfos", "{\"bookIds\":[\"" + bookId + "\"]}",
+        cookieHeader(vid_, skey_, refreshToken_), 12000, code, {}, &refreshToken_, preferences_, &skey_, nullptr, nullptr, nullptr, &sink);
+    expired = requiresLogin(code, prefix);
+    if (cancelled() || expired) return Issue::Network;
+    if (sink.issue() != Issue::None) return sink.issue();
+    if (code != 200) return Issue::Network;
+
+    const auto discard = [&](Issue issue) {
+        storage_->remove(tmp);
+        if (details) releaseChapters(*details);
+        return issue;
+    };
+    const size_t accepted = sink.written();
+    const bool committed = sink.persist(tmp);
+    sink.clear();
+    File f = committed ? storage_->open(tmp) : File();
+    const size_t persisted = f ? f.size() : 0;
+    const bool lengthOk = f && accepted && accepted == persisted;
+    Serial.printf("Y1 WR catalog storage accepted=%u persisted=%u match=%u\n",
+                  unsigned(accepted), unsigned(persisted), unsigned(lengthOk));
+    Serial.printf("Y1 WR catalog book=%s http=%d bytes=%u\n", bookId.c_str(), code, unsigned(persisted));
+    bool outOfMemory = false;
+    bool parsed = false;
+    if (lengthOk && !cancelled()) {
+        parsed = details ? parseChapters(f, *details, outOfMemory, this)
+                         : visitChapters(f, [](const String&, const String&) { return true; }, &outOfMemory, this);
+    }
     f.close();
-    if(!ok || cancelled()) {storage_->remove(tmp);return false;}
-    const bool previous=storage_->exists(path);
-    if(storage_->exists(old)) storage_->remove(old);
-    if(previous && !storage_->rename(path,old)) return false;
-    if(!storage_->rename(tmp,path)){if(previous) storage_->rename(old,path);return false;}
-    if(previous) storage_->remove(old);return true;
+    if (cancelled()) return discard(Issue::Network);
+    if (!lengthOk) return discard(Issue::Storage);
+    if (!parsed) return discard(outOfMemory ? Issue::NoMemory : Issue::Invalid);
+
+    const bool previous = storage_->exists(path);
+    if (previous && ((storage_->exists(old) && !storage_->remove(old)) || !storage_->rename(path, old)))
+        return discard(Issue::Storage);
+    if (!storage_->rename(tmp, path)) {
+        if (previous) storage_->rename(old, path);
+        return discard(Issue::Storage);
+    }
+    if (previous) storage_->remove(old);
+    Serial.println("Y1 WR catalog result=ok");
+    return Issue::None;
 }
 
 bool WeReadClient::loadDetails(const WeReadBook& book, WeReadDetails& details) {
@@ -2165,14 +2322,17 @@ bool WeReadClient::loadDetails(const WeReadBook& book, WeReadDetails& details) {
         if (!sessionExpired_) fetchCover(withCover);
         if (!cancelled() && !sessionExpired_) {
             bool expired=false;
-            refreshCatalog(book.bookId,&details,expired);
+            details.catalogIssue = refreshCatalog(book.bookId, &details, expired);
             if(expired && !cancelled()) invalidateSession();
         }
     }
     details.sessionExpired = sessionExpired_ || !hasSession();
     if (details.chapterIds.empty() && !cancelled()) {
         const String path=prefix+".catalog";
-        File cached=storage_->open(storage_->exists(path)?path:path+".old");parseChapters(cached,details);
+        File cached = storage_->open(storage_->exists(path) ? path : path + ".old");
+        bool outOfMemory = false;
+        details.catalogFromCache = parseChapters(cached, details, outOfMemory, this);
+        if (outOfMemory) details.catalogIssue = WeReadCatalogIssue::NoMemory;
     }
     return !cancelled();
 }
@@ -2530,7 +2690,10 @@ bool WeReadClient::cachedCatalog(const WeReadBook& book, WeReadDetails& details)
     const String path="/WeRead/."+book.bookId+".catalog";
     File f=storage_->open(storage_->exists(path)?path:path+".old");
     details.trialOnly = book.trialOnly;
-    return f && parseChapters(f, details);
+    bool outOfMemory = false;
+    details.catalogFromCache = parseChapters(f, details, outOfMemory);
+    if (outOfMemory) details.catalogIssue = WeReadCatalogIssue::NoMemory;
+    return details.catalogFromCache;
 }
 
 void WeReadClient::rememberSerial(const String& path) const {

@@ -1,10 +1,12 @@
 # 简书 Y1 固件
 
-当前源码版本 **1.1.1**。已发布的安装包、固件镜像和安卓 App 可在 [GitHub Releases](https://github.com/PengSlideLab1719/jianshuY1-PengSlideLab--firmware/releases/latest) 下载。
+当前源码版本 **1.1.2**。已发布的安装包、固件镜像和安卓 App 可在 [GitHub Releases](https://github.com/PengSlideLab1719/jianshuY1-PengSlideLab--firmware/releases/latest) 下载。
 
-## 1.1.1 更新
+## 1.1.2 更新
 
-手动锁屏恢复原有刷新流程；定时自动锁屏也调用同一路径，使两种锁屏方式保持一致。
+- 修复部分微信读书书籍无法加载章节目录的问题。
+- 目录不完整或刷新失败时保留可用的旧目录，并明确提示正在使用缓存。
+- 优化长目录的内存使用；内存或存储不足时给出提示。
 
 适用于简书 Y1 墨水屏阅读器的第三方固件，基于 ESP32-S3 和 Arduino-ESP32。此仓库包含固件源码、编译资源，以及固件内置的离线传书网页。
 

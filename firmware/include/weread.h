@@ -16,13 +16,21 @@ struct WeReadBook {
     bool trialOnly = false;
 };
 
+enum class WeReadCatalogIssue : uint8_t { None, Network, TooLarge, NoMemory, Storage, Invalid };
+
+// Leave internal RAM available for Wi-Fi even when a directory fills PSRAM.
+template<class T> using WeReadCatalogRows = std::vector<T, OnlineCatalogAllocator<T, false>>;
+using WeReadCatalogText = std::basic_string<char, std::char_traits<char>, OnlineCatalogAllocator<char, false>>;
+
 struct WeReadDetails {
     String introduction;
     bool sessionExpired = false;
     bool trialOnly = false;
-    OnlineCatalogRows<OnlineCatalogText> chapterIds;
-    OnlineCatalogRows<OnlineCatalogText> chapterTitles;
-    OnlineCatalogRows<bool> chapterPaid;
+    bool catalogFromCache = false;
+    WeReadCatalogIssue catalogIssue = WeReadCatalogIssue::None;
+    WeReadCatalogRows<WeReadCatalogText> chapterIds;
+    WeReadCatalogRows<WeReadCatalogText> chapterTitles;
+    WeReadCatalogRows<bool> chapterPaid;
 };
 
 struct WeReadPosition {
@@ -99,7 +107,7 @@ public:
     bool pushProgress(const String& path, const WeReadPosition& local);
 
 private:
-    bool refreshCatalog(const String&,WeReadDetails*,bool&);
+    WeReadCatalogIssue refreshCatalog(const String&, WeReadDetails*, bool& expired);
     bool downloadUnit(const WeReadBook&, const WeReadDetails&, unsigned, bool, bool, String&);
     Preferences* preferences_ = nullptr;
     fs::FS* storage_ = nullptr;

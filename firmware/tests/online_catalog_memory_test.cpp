@@ -5,8 +5,10 @@
 #include <iostream>
 #include <unordered_set>
 static std::unordered_set<void*> external;
+static bool externalFull = false;
 void* heap_caps_malloc(std::size_t n, unsigned caps) {
     assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (externalFull) return nullptr;
     void* p = std::malloc(n);
     assert(p && external.insert(p).second);
     return p;
@@ -33,5 +35,18 @@ int main() {
     decltype(rows){}.swap(rows);
     decltype(paid){}.swap(paid);
     assert(external.empty());
+    {
+        std::vector<int, OnlineCatalogAllocator<int, false>> strict;
+        strict.reserve(8);
+        strict.push_back(7);
+        externalFull = true;
+        bool caught = false;
+        try { strict.reserve(16); }
+        catch (const std::bad_alloc&) { caught = true; }
+        assert(caught && strict.size() == 1 && strict.front() == 7);
+        assert(external.size() == 1);
+    }
+    assert(external.empty());
+    std::cout << "PSRAM exhaustion reports bad_alloc without spilling into internal RAM\n";
     std::cout << "3500 catalog records, external allocation, filtered order and release OK\n";
 }

@@ -20,4 +20,20 @@ int main(){
     }
     std::cout<<count<<" rows: flat, nested, and wrapped; truncated input rejected\n";
  }
+ const auto checkRows = [](const std::string& body, bool expectedOk, int expectedRows) {
+    size_t pos = 0;
+    auto fill = [&](char* p, size_t n) {
+      n = std::min({size_t(13), n, body.size() - pos});
+      memcpy(p, body.data() + pos, n);
+      pos += n;
+      return n;
+    };
+    fqcatalog::Reader<decltype(fill)> reader(fill);
+    int rows = 0;
+    const bool ok = reader.walkWeRead([&](const auto&) { ++rows; return true; });
+    assert(ok == expectedOk && rows == expectedRows);
+ };
+ checkRows(R"({"data":{"chapterInfos":[{"bookId":10,"title":"Book title","updated":[{"chapterUid":1,"title":"One"},{"chapterUid":2,"title":"Two"}]}]}})", true, 2);
+ checkRows(R"({"data":{"chapterInfos":[{"bookId":10,"updated":[{"chapterUid":1,"title":"One"},{"chapterIdx":2,"title":"Two"},{"chapterUid":3,"title":"Three"}]}]}})", false, 1);
+ std::cout << "Named wrappers accepted; chapter rows missing IDs reject the whole update\n";
 }

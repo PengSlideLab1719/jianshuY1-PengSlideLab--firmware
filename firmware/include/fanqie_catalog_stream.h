@@ -48,10 +48,12 @@ public:
             if(depth>12) return false;
             if(token()=='[') return seq('[',']',[&]{return self(self,depth+1,inList);});
             if(token()!='{') return value(nullptr);
-            std::string record="{", field; bool hasId=false;
+            std::string record="{", field; bool hasId=false, hasChapters=false;
             bool ok=object([&](const std::string& key){
-                if((key=="\"updated\"" || key=="\"chapterInfos\"") && token()=='[')
+                if((key=="\"updated\"" || key=="\"chapterInfos\"") && token()=='[') {
+                    hasChapters=true;
                     return self(self,depth+1,true);
+                }
                 if(key=="\"data\"" && !inList) return self(self,depth+1,false);
                 if(inList && (key=="\"chapterUid\"" || key=="\"title\"" || key=="\"price\"" || key=="\"paid\"" || key=="\"wordCount\"" || key=="\"chapterIdx\"")) {
                     field.clear(); if(!value(&field)) return false;
@@ -61,8 +63,11 @@ public:
                 }
                 return value(nullptr);
             });
-            if(ok && hasId){found=true;record+='}';return row(record);}
-            return ok;
+            if (!ok) return false;
+            if(hasId){found=true;record+='}';return row(record);}
+            // Wrappers can have a title, but a chapter row without an ID
+            // cannot safely be omitted from a complete catalog update.
+            return hasChapters || record.size()==1;
         };
         return node(node,0,token()=='[') && token()<0 && found;
     }
