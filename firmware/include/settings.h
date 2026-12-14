@@ -15,7 +15,7 @@ struct SettingSpec {
     const char* id;
     const char* group;
     const char* label;
-    const char* options[6];
+    const char* options[8];
     uint8_t count;
     uint8_t initial;
 };

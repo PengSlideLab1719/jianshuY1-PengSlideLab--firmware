@@ -1,4 +1,4 @@
-const fontSizes = [11, 12, 14, 16, 18, 20, 24, 28, 32, 36];
+const fontSizes = [11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48];
 
 function deviceCodes() {
   const codes = new Set();

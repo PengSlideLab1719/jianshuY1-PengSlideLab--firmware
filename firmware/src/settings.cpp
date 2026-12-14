@@ -5,7 +5,7 @@ const char* const settingsGroups[] = {"阅读", "墨水屏", "休眠与电源", 
 const size_t settingsGroupCount = sizeof(settingsGroups) / sizeof(settingsGroups[0]);
 
 const SettingSpec settingsSpec[] = {
-    {Setting::Size, "size", "阅读", "字号", {"20", "24", "28", "32", "36"}, 5, 1},
+    {Setting::Size, "size", "阅读", "字号", {"20", "24", "28", "32", "36", "40", "44", "48"}, 8, 1},
     {Setting::Line, "line", "阅读", "行距", {"紧凑", "标准", "宽松"}, 3, 1},
     {Setting::Paragraph, "paragraph", "阅读", "段距", {"无", "标准", "宽松"}, 3, 1},
     {Setting::Margin, "margin", "阅读", "页边距", {"窄", "标准", "宽"}, 3, 1},

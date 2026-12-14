@@ -36,6 +36,12 @@ struct DecodedPack {
     size_t at = SIZE_MAX;
 };
 DecodedPack largePack, smallPack, previousSmallPack;
+
+void releaseUnifont() {
+    free(unifont);
+    unifont = nullptr;
+}
+
 void releasePackBuffers() {
     for (auto* cache : {&largePack, &smallPack, &previousSmallPack}) {
         free(cache->data);
@@ -146,6 +152,7 @@ const PackSegment& closestSegment(const std::vector<PackSegment>& segments, int 
 }
 
 const uint8_t* decodePackSegment(const PackSegment& segment) {
+    if (segment.size >= 40) releaseUnifont();
     auto& cache = packBuffer(segment);
     if (cache.at == segment.bodyAt) return cache.data;
     File file = packStorage->open(packPath);
@@ -334,6 +341,10 @@ bool initBuiltIn() {
 
 const uint8_t* record(uint32_t ch) {
     static const uint8_t emptyGlyph[33]{};
+    // Packed fonts are self-contained for the supported device character set.
+    // Do not reallocate the 2 MB fallback bitmap for a rare unsupported glyph
+    // while a large (40–48 px) packed segment is resident.
+    if (packStorage) return emptyGlyph;
     const uint8_t* font = loadUnifont();
     if (!font) return emptyGlyph;
     const uint8_t* glyph = font + (ch < 65536 ? ch : 0xfffd) * 33;
@@ -383,6 +394,9 @@ bool Screen::loadFont(fs::FS& storage, const String& path, int size, FontLoad mo
     uint8_t magic[4];
     if (file.read(magic, sizeof(magic)) != sizeof(magic)) return false;
     if (memcmp(magic, "Y1FB", sizeof(magic)) == 0) {
+        uiGroups.clear();
+        releasePackBuffers();
+        releaseUnifont();
         std::vector<PackSegment> segments;
         for (size_t at = 0; at < length;) {
             PackSegment segment;
@@ -392,17 +406,27 @@ bool Screen::loadFont(fs::FS& storage, const String& path, int size, FontLoad mo
         }
         largePack.at = smallPack.at = previousSmallPack.at = SIZE_MAX;
         const auto& segment = closestSegment(segments, size);
-        if (mode == FontLoad::Apply) {
-            if (!readPackData(file, segment, packBuffer(segment))) return false;
-            if (!clearSavedFontCache(storage)) { releasePackBuffers(); return false; }
-        }
+        // Free a previously imported TTF before decoding the large replacement.
         free(customFont_);
         customFont_ = nullptr;
         packSegments.swap(segments);
         packStorage = &storage;
         packPath = path;
+        if (mode == Screen::FontLoad::Apply && !clearSavedFontCache(storage)) {
+            resetFont();
+            return false;
+        }
         prepareUiCache(storage, file, path, mode);
-        releasePackBuffers();
+        if (mode == Screen::FontLoad::Apply) {
+            // Keep the selected segment resident after an explicit Apply so a
+            // book opened immediately afterwards reuses validated data.
+            if (!readPackData(file, segment, packBuffer(segment))) {
+                resetFont();
+                return false;
+            }
+        } else {
+            releasePackBuffers();
+        }
         return true;
     }
     if (!file.seek(0)) return false;
