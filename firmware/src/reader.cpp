@@ -1,4 +1,5 @@
 #include "reader.h"
+#include "chapter_navigation.h"
 #include "book_cache.h"
 #include "txt_toc.h"
 #include <BookImport.h>
@@ -343,10 +344,12 @@ String Reader::meter() const {
 String Reader::chapter() const {
     if (position_ == CoverPosition) return "封面";
     if (comic_ || chapters_.empty() || pages_.empty()) return "";
-    const auto location = pdf_ ? pdfposition::pack(pdfPage_, 0) : position_;
-    auto next = std::upper_bound(chapters_.begin(), chapters_.end(), location,
-        [](uint32_t offset, const Chapter& chapter) { return offset < chapter.position; });
-    return next == chapters_.begin() ? chapters_.front().name : (next - 1)->name;
+    return chapters_[currentChapterIndex()].name;
+}
+
+unsigned Reader::currentChapterIndex() const {
+    if (position_ == CoverPosition) return 0;
+    return chapternav::atOffset(chapters_, pdf_ ? pdfposition::pack(pdfPage_, 0) : position_);
 }
 
 int Reader::byteAt(uint32_t offset) {

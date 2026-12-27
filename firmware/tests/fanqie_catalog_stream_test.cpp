@@ -5,7 +5,7 @@
 #include <iostream>
 
 int main(){
- for(int count : {500,3500}) {
+ for(int count : {500,3500,10000}) {
     auto title=[](int i){return std::string("第")+std::to_string(i)+"章 · 测试\\\"[卷,一]";};
     std::string net=R"({"other":{"x":true},"data":{"chapterListWithVolume":[[)", cache;
     for(int i=1;i<=count;++i){

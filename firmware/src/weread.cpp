@@ -593,7 +593,7 @@ struct ChapterWords {
 };
 ChapterWords chapterWords(fs::FS& storage, const String& path, const String& chapterId);
 
-bool readProgressToc(fs::FS& storage, const String& path, uint32_t offset, WeReadPosition& position) {
+bool readProgressToc(fs::FS& storage, const String& path, uint32_t offset, WeReadPosition& position, bool idOnly = false) {
     File toc = storage.open(tocPathFor(storage, path));
     File text = storage.open(WeReadClient::textPath(storage, path));
     if (!toc || !text) return false;
@@ -612,6 +612,7 @@ bool readProgressToc(fs::FS& storage, const String& path, uint32_t offset, WeRea
         if (offset < start) break;
         if (offset >= end) { ++index; continue; }
         position.chapterId = line.substring(0, first);
+        if (idOnly) return true;
         position.index = fourth > third ? strtoul(line.c_str() + third + 1, nullptr, 10) : index;
         position.spineIndex = fifth > fourth ? strtoul(line.c_str() + fourth + 1, nullptr, 10) : position.index;
         position.title = line.substring((fifth > fourth ? fifth : fourth > third ? fourth : third) + 1);
@@ -1980,6 +1981,34 @@ bool appendChapterTextFromFile(fs::FS& storage, const String& textPath, const St
     if (savedSize != output.position())
         Serial.printf("Y1 WeRead chapter size wanted=%u saved=%u\n", output.position(), savedSize);
     return saved && savedSize == output.position();
+}
+
+String WeReadClient::chapterIdAt(const String& path, uint32_t offset) const {
+    WeReadPosition position;
+    if (storage_) readProgressToc(*storage_, path, offset, position, true);
+    return position.chapterId;
+}
+
+void WeReadClient::cachedRange(const String& path, unsigned& first, unsigned& total) const {
+    const String rangePath = cacheFile(*storage_, path, "range");
+    if (rangePath.isEmpty()) return;
+    File range = storage_->open(rangePath);
+    if (!range) return;
+    const unsigned count = range.parseInt(), selected = range.parseInt();
+    if (selected != total || count <= selected) return;
+    // A legacy bundle contains one contiguous range. Read only its first index.
+    const bool epub = path.endsWith(".epub");
+    File map = storage_->open(cacheFile(*storage_, path, epub ? "chapters" : "toc"));
+    if (!map) return;
+    if (epub && map.readStringUntil('\n') != "chapters") return;
+    const String line = map.readStringUntil('\n');
+    int start = 0;
+    for (int i = 0; i < (epub ? 1 : 3); ++i) {
+        start = line.indexOf('\t', start) + 1;
+        if (!start) return;
+    }
+    const unsigned index = strtoul(line.c_str() + start, nullptr, 10);
+    if (index <= count - selected) { first = index + 1; total = count; }
 }
 
 bool WeReadClient::localPosition(const String& path, uint32_t offset, WeReadPosition& position, unsigned percent) const {

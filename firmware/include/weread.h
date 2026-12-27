@@ -83,6 +83,8 @@ public:
     bool downloadBook(const WeReadBook& book, const WeReadDetails& details, unsigned first, unsigned last,
                       bool images, String& path);
     bool pullProgress(const String& path, WeReadPosition& position);
+    String chapterIdAt(const String& path, uint32_t offset) const;
+    void cachedRange(const String& path, unsigned& first, unsigned& total) const;
     bool localPosition(const String& path, uint32_t offset, WeReadPosition& position, unsigned percent = 0) const;
     bool locateProgress(const String& path, const WeReadPosition& position, uint32_t& offset) const;
     void resetOperation() {

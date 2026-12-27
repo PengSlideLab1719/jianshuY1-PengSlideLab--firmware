@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "reader.h"
+#include "chapter_navigation.h"
 #include <BookImport.h>
 #include "library.h"
 #include "transfer.h"
@@ -56,7 +57,7 @@ enum class Dialog {
     None, PowerOff, Setting, Font, PageNumber, Percent, RecorderMenu, RecordingInfo,
     DeleteRecording, DeleteWeReadCache, Wallpaper, Favorite, Remote, DeleteImage, WeReadLogout,
     LocalBookMenu, DeleteLocalBook, WeReadLocalMenu, WifiMethod, WifiPassword, FanqieNumber,
-    FanqieLocalMenu, DeleteFanqieCache, SavedWifiMenu, ForgetWifi
+    FanqieLocalMenu, DeleteFanqieCache, SavedWifiMenu, ForgetWifi, ChapterNumber
 };
 enum class WeReadJob { Details, Download, Compare, Upload, Shelf, DownloadCatalog, OpenShelf, Covers, Pending, Apply, Chapter, Neighbor };
 enum class WeReadShelfAction { OpenOrDownload, Details, Refresh, Cache, Login, Delete };
@@ -165,6 +166,10 @@ unsigned countdown = 180;
 String jumpInput;
 unsigned jumpKey = 0;
 bool jumpFresh = false;
+unsigned chapterJumpTotal = 0;
+uint32_t pendingChapterOffset = UINT32_MAX; // Preserve numeric jump intent across Wi-Fi/login.
+// Older WeRead range downloads stored consecutive chapters in one EPUB/TXT.
+unsigned localFirstChapter = 1, localTotalChapters = 0;
 std::atomic<bool> locking{false};
 std::atomic<bool> wereadJobDone{false};
 bool wereadJobActive = false;
@@ -403,7 +408,8 @@ void setActiveReadingMode(ReadingMode mode) {
 
 void enter(Page target, unsigned focus = 0) {
     if(page==Page::Reader && target!=Page::Reader) {
-        wrSource.clear();wrChecked.clear();wrAdvance=false;wrBound.clear();
+        wrSource.clear(); wrChecked.clear(); wrAdvance = false;
+        if (target != Page::Menu && target != Page::Chapters) wrBound.clear();
         if(wereadJobActive && wereadJob==WeReadJob::Neighbor) weread.cancelOperation();
     }
     const bool offlineShelf = isWeReadOnlineShelf(target) && !wifiStation.connected();
@@ -421,6 +427,7 @@ void enter(Page target, unsigned focus = 0) {
         wereadCachedBooks = weread.cachedBooks();
         focus = wereadCachedBooks.empty() ? 0 : min(focus, unsigned(wereadCachedBooks.size() - 1));
     }
+    if (target == Page::WeReadRange) focus = min(focus, unsigned(wrCatalog->chapterIds.size()));
     if (target == Page::WeReadShelf)
         focus = weread.books().empty() ? 0 : min(focus, unsigned(weread.books().size() - 1));
     if (target == Page::FanqieShelf)
@@ -883,6 +890,36 @@ void finishFanqieNeighborPrefetch(bool downloaded);
 bool wrSerialReading() {
     return page==Page::Reader && !locking && dialog==Dialog::None && reader.ready() && readingMode==ReadingMode::WeRead && reader.path().indexOf(".serial/")>=0;
 }
+int wrChapterIndex(const WeReadBook& book, const WeReadDetails& catalog, const String& path) {
+    const int slash = path.lastIndexOf('/');
+    const int sep = path.lastIndexOf('-', slash);
+    if (sep < 0) return -1;
+    const String cid = path.substring(sep + 1, slash);
+    if (weread.serialPath(book, cid) != path) return -1;
+    return chapternav::byId(catalog.chapterIds, cid.c_str(), [](const auto& id) -> const auto& { return id; });
+}
+
+unsigned wrCatalogFocus() {
+    const auto& book = wereadSelectedBook;
+    const bool current = reader.ready() && readingMode == ReadingMode::WeRead &&
+                         (reader.path().endsWith("/" + book.bookId + ".epub") ||
+                          reader.path() == "/WeRead/" + book.bookId + ".txt");
+    const String path = current ? reader.path() : weread.cachedBook(book);
+    if (path.isEmpty()) return 1;
+    if (current && wrBound == path && wrReadingCatalog == wrCatalog && wrIndex >= 0) return wrIndex + 1;
+    if (path.indexOf(".serial/") >= 0) {
+        const int row = wrChapterIndex(book, *wrCatalog, path);
+        return row < 0 ? 1 : row + 1;
+    }
+    uint32_t offset = current ? reader.textOffset() : 0;
+    if (!current) for (const auto& record : reader.history()) {
+        if (record.path == path) { offset = record.offset; break; }
+    }
+    const String id = weread.chapterIdAt(path, offset);
+    const int row = chapternav::byId(wrCatalog->chapterIds, id.c_str(), [](const auto& uid) -> const auto& { return uid; });
+    return row < 0 ? 1 : row + 1;
+}
+
 void bindWrChapter() {
     if (wrBound==reader.path() || (wereadJobActive && wereadJob==WeReadJob::Neighbor)) return;
     wrBound=reader.path(); wrChecked.clear(); wrSource.clear(); wrFailed=false; wrIndex=-1;
@@ -894,18 +931,12 @@ void bindWrChapter() {
         if(id==wrCatalogBook && !wrCatalog->chapterIds.empty()) wrReadingCatalog=wrCatalog;
         else { wrReadingCatalog=std::make_shared<WeReadDetails>(); weread.cachedCatalog(wrReadingBook,*wrReadingCatalog); }
     }
-    const int sep=wrBound.lastIndexOf('-',slash);
-    if(sep<0) return;
-    const String cid=wrBound.substring(sep+1,slash);
-    if(weread.serialPath(wrReadingBook,cid)!=wrBound) return;
-    const auto& ids=wrReadingCatalog->chapterIds;
-    const auto it=std::find(ids.begin(),ids.end(),cid.c_str());
-    if(it!=ids.end()) wrIndex=it-ids.begin();
-    weread.rememberSerial(wrBound);
+    wrIndex = wrChapterIndex(wrReadingBook, *wrReadingCatalog, wrBound);
+    if (wrIndex >= 0) weread.rememberSerial(wrBound);
 }
 void wrBoundaryFailure() {
     if(readerReturnPage==Page::WeReadRange) {
-        reader.save(); queueWeReadProgress(); enter(Page::WeReadRange,readerReturnFocus);
+        reader.save(); queueWeReadProgress(); enter(Page::WeReadRange,wrCatalogFocus());
         message="未能获取相邻章节，已返回目录";
     } else message="已到已下载章节末尾";
     dirty=true;
@@ -1016,10 +1047,9 @@ void openFanqieCache(unsigned focus = 0) {
     enter(Page::FanqieCache, fanqieCachedBooks.empty() ? 0 : min(focus, unsigned(fanqieCachedBooks.size() - 1)));
 }
 
-void resumeFanqieBook(const FanqieBook& book) {
-    fanqieBook = book;
+String lastFanqiePath(const FanqieBook& book) {
     const String prefix = "/Fanqie/" + book.id + '/';
-    if (reader.ready() && reader.path().startsWith(prefix)) { openBook(reader.path(), true, false); return; }
+    if (reader.ready() && reader.path().startsWith(prefix)) return reader.path();
     String path = settings.storage().getString(modeRecentKey(ReadingMode::Fanqie), "");
     if (!path.startsWith(prefix) || !SD.exists(path)) {
         path.clear();
@@ -1027,6 +1057,20 @@ void resumeFanqieBook(const FanqieBook& book) {
             if (record.path.startsWith(prefix) && SD.exists(record.path)) { path = record.path; break; }
         }
     }
+    return path;
+}
+
+unsigned fanqieCurrentRow() {
+    const String path = lastFanqiePath(fanqieBook);
+    if (path.isEmpty()) return 0;
+    const String id = path.substring(path.lastIndexOf('/') + 1, path.length() - 4);
+    const int row = chapternav::byId(fanqie.chapters(), id.c_str(), [](const auto& ch) -> const auto& { return ch.id; });
+    return row < 0 ? 0 : row;
+}
+
+void resumeFanqieBook(const FanqieBook& book) {
+    fanqieBook = book;
+    String path = lastFanqiePath(book);
     if (path.isEmpty()) {
         if (!fanqie.readCatalog(book, true)) { message = "暂无可打开的章节"; dirty = true; return; }
         path = FanqieClient::chapterPath(book, fanqie.chapters().front());
@@ -1034,7 +1078,7 @@ void resumeFanqieBook(const FanqieBook& book) {
     openBook(path, true, false);
 }
 
-void restoreFanqieCatalog(const String& bookId, unsigned focus, bool offline = false) {
+void restoreFanqieCatalog(const String& bookId, unsigned focus = UINT_MAX, bool offline = false) {
     const auto& books = fanqie.shelf();
     const auto found = std::find_if(books.begin(), books.end(), [&](const auto& book) { return book.id == bookId; });
     fanqieBook = fanqie.bookById(bookId);
@@ -1046,6 +1090,7 @@ void restoreFanqieCatalog(const String& bookId, unsigned focus, bool offline = f
         return;
     }
     location = fanqieBook.id;
+    if (focus == UINT_MAX) focus = (offline ? 1 : FanqieCatalogActions) + fanqieCurrentRow();
     enter(offline ? Page::FanqieCachedCatalog : Page::FanqieCatalog, focus);
 }
 
@@ -1064,7 +1109,7 @@ void clearFanqieNeighborPrefetch() {
 void reportFanqieNeighborFailure(const String& reason) {
     if (readerReturnPage == Page::FanqieCatalog) {
         reader.save();
-        restoreFanqieCatalog(readerReturnLocation, readerReturnFocus);
+        restoreFanqieCatalog(readerReturnLocation);
         message = reason;
     } else {
         fanqieNeighborFailed = true;
@@ -1135,15 +1180,60 @@ FanqieBook fanqieBookForPath(const String& path) {
     return slash > 8 ? fanqie.bookById(path.substring(8, slash)) : FanqieBook{};
 }
 
-void openFanqieReaderChapters() {
-    const String path = reader.path();
-    fanqieBook = fanqieBookForPath(path);
-    if (!fanqie.readCatalog(fanqieBook, true)) { message = "暂无已下载章节"; dirty = true; return; }
-    const String id = path.substring(path.lastIndexOf('/') + 1, path.length() - 4);
-    const auto& chapters = fanqie.chapters();
-    auto it = std::find_if(chapters.begin(), chapters.end(), [&](const auto& c) { return c.id == id.c_str(); });
-    location = "已下载章节";
-    enter(Page::Chapters, it == chapters.end() ? 0 : unsigned(it - chapters.begin()));
+bool wrSerialCatalog() {
+    return readingMode == ReadingMode::WeRead && reader.path().indexOf(".serial/") >= 0 &&
+           wrReadingCatalog && wrBound == reader.path() && wrIndex >= 0;
+}
+
+// Only probe visible WeRead rows, and keep them across cursor/keypad redraws.
+struct WrCachedRow { unsigned number = 0; bool downloaded = false; };
+std::array<WrCachedRow, 16> wrCachedRows;
+
+String wrLocalChapterPath(unsigned index) {
+    const String path = weread.serialPath(wrReadingBook, wrReadingCatalog->chapterIds[index].c_str());
+    return path.length() && SD.exists(WeReadClient::archivePath(SD, path)) ? path : String();
+}
+
+void openReaderChapters() {
+    if (readingMode == ReadingMode::Fanqie) {
+        fanqieBook = fanqieBookForPath(reader.path());
+        if (readerReturnPage == Page::FanqieCatalog && fanqie.ensureCatalog(fanqieBook, false)) {
+            location = fanqieBook.id;
+            enter(Page::FanqieCatalog, FanqieCatalogActions + fanqieCurrentRow());
+            return;
+        }
+        if (!fanqie.ensureCatalog(fanqieBook, true)) { message = "暂无已下载章节"; dirty = true; return; }
+        location = "已下载章节";
+        enter(Page::Chapters, fanqieCurrentRow());
+        return;
+    }
+    if (readingMode == ReadingMode::WeRead && readerReturnPage == Page::WeReadRange && !wrCatalog->chapterIds.empty()) {
+        enter(Page::WeReadRange, wrCatalogFocus());
+        return;
+    }
+    if (readingMode == ReadingMode::WeRead && reader.path().indexOf(".serial/") >= 0) {
+        if (!wrSerialCatalog() && wereadJobActive && wereadJob == WeReadJob::Neighbor) {
+            message = "正在结束预加载，请稍后再试"; dirty = true; return;
+        }
+        bindWrChapter();
+        if (!wrSerialCatalog()) {
+            message = wrReadingCatalog && wrReadingCatalog->catalogIssue == WeReadCatalogIssue::NoMemory ?
+                "内存不足，无法加载目录" : "请在在线书架更新本书目录";
+            dirty = true;
+            return;
+        }
+        wrCachedRows.fill({});
+        location = "章节目录";
+        enter(Page::Chapters, unsigned(wrIndex));
+        return;
+    }
+    // Finish any pending local TOC expansion before resolving the saved offset.
+    localFirstChapter = 1;
+    localTotalChapters = reader.chapters().size();
+    if (readingMode == ReadingMode::WeRead)
+        weread.cachedRange(reader.path(), localFirstChapter, localTotalChapters);
+    location = "章节目录";
+    enter(Page::Chapters, reader.currentChapterIndex());
 }
 
 void drawFanqieCover(const FanqieBook& book, int x, int y) {
@@ -1271,7 +1361,7 @@ void serviceFanqie() {
             case FanqieJob::Catalog:
                 if (fanqieSucceeded || (fanqieReturn == Page::FanqieShelf && fanqie.readCatalog(fanqieBook))) {
                     location = fanqieBook.id;
-                    enter(Page::FanqieCatalog, FanqieCatalogActions);
+                    enter(Page::FanqieCatalog, FanqieCatalogActions + fanqieCurrentRow());
                     if (!fanqieSucceeded) message = "已打开缓存目录";
                     else {
                         unsigned arrivals = 0;
@@ -1296,7 +1386,7 @@ void serviceFanqie() {
             case FanqieJob::Chapter:
                 enter(Page::FanqieCatalog, fanqieReturnFocus);
                 if (fanqieChapterResult == FanqieClient::Download::Body || fanqieChapterResult == FanqieClient::Download::Preview)
-                    openBook(FanqieClient::chapterPath(fanqieBook, fanqieChapter), true, false);
+                    openBook(FanqieClient::chapterPath(fanqieBook, fanqieChapter), true, false, pendingChapterOffset);
                 else message = fanqieChapterResult == FanqieClient::Download::Cancelled ? String("已取消下载") : fanqie.error();
                 break;
             case FanqieJob::Compare:
@@ -1600,11 +1690,59 @@ unsigned listCount() {
         case Page::Wallpapers: return entries.size() + 1;
         case Page::Fonts: return entries.size() + 1;
         case Page::Menu: return 8 + unsigned(reader.canReturnFromJump()) + unsigned(readingMode != ReadingMode::Local);
-        case Page::Chapters: return readingMode == ReadingMode::Fanqie ? fanqie.chapters().size() : reader.chapters().size();
+        case Page::Chapters:
+            if (readingMode == ReadingMode::Fanqie) return fanqie.chapters().size();
+            if (wrSerialCatalog()) return wrReadingCatalog->chapterTitles.size();
+            return reader.chapters().size();
         case Page::Stats: return reader.history().size();
         case Page::ImageMenu: return sizeof(ImageActions) / sizeof(*ImageActions);
         default: return 0;
     }
+}
+
+bool chapterList() {
+    return page == Page::Chapters || page == Page::WeReadRange ||
+           page == Page::FanqieCatalog || page == Page::FanqieCachedCatalog;
+}
+
+unsigned chapterActions() {
+    if (page == Page::FanqieCatalog) return FanqieCatalogActions;
+    return page == Page::Chapters ? 0 : 1;
+}
+
+unsigned chapterNumber(unsigned row) {
+    if (page == Page::FanqieCachedCatalog || (page == Page::Chapters && readingMode == ReadingMode::Fanqie))
+        return fanqie.chapters()[row].ordinal;
+    if (page == Page::Chapters && !wrSerialCatalog()) return localFirstChapter + row;
+    return row + 1;
+}
+
+String chapterPrefix(unsigned row) {
+    const unsigned n = chapterNumber(row);
+    return n ? String(n) + ". " : String();
+}
+
+void showChapterNumber() {
+    const unsigned count = listCount() - chapterActions();
+    unsigned current;
+    if (page == Page::WeReadRange) {
+        current = wrCatalogFocus();
+        chapterJumpTotal = count;
+    } else if (page == Page::FanqieCatalog || page == Page::FanqieCachedCatalog || readingMode == ReadingMode::Fanqie) {
+        current = chapterNumber(fanqieCurrentRow());
+        chapterJumpTotal = fanqie.catalogSize();
+    } else if (wrSerialCatalog()) {
+        current = wrIndex + 1;
+        chapterJumpTotal = count;
+    } else {
+        current = chapterNumber(reader.currentChapterIndex());
+        chapterJumpTotal = localTotalChapters;
+    }
+    if (!chapterJumpTotal) { message = "缺少原书目录，请先刷新目录"; dirty = true; return; }
+    jumpInput = current ? String(current) : String();
+    jumpFresh = true;
+    jumpKey = 0;
+    showDialog(Dialog::ChapterNumber);
 }
 
 String fanqieChapterTitle(const String& path);
@@ -1673,11 +1811,12 @@ String entry(unsigned index) {
             }
             const auto& chapter = fanqie.chapters()[index];
             const auto cache = fanqieCatalogCache(index);
-            if (page == Page::FanqieCachedCatalog)
-                return cache == FanqieClient::Cache::Preview ? String("试读已存  ") + chapter.title.c_str() : String(chapter.title.c_str());
-            if (cache == FanqieClient::Cache::Body) return String("已下载  ") + chapter.title.c_str();
-            if (chapter.newArrival) return String("新章  ") + chapter.title.c_str();
-            return chapter.title.c_str();
+            String label = chapterPrefix(index);
+            if (page == Page::FanqieCachedCatalog) {
+                if (cache == FanqieClient::Cache::Preview) label += "试读已存  ";
+            } else if (cache == FanqieClient::Cache::Body) label += "已下载  ";
+            else if (chapter.newArrival) label += "新章  ";
+            return label + chapter.title.c_str();
         }
         case Page::FanqieDownload:
             if (index == 0 || index == 1) {
@@ -1708,7 +1847,17 @@ String entry(unsigned index) {
             if (readingMode != ReadingMode::Local && index + 2 == listCount()) return "同步阅读进度";
             return menu[index];
         }
-        case Page::Chapters: return readingMode == ReadingMode::Fanqie ? String(fanqie.chapters()[index].title.c_str()) : reader.chapters()[index].name;
+        case Page::Chapters: {
+            String label = chapterPrefix(index);
+            if (readingMode == ReadingMode::Fanqie) return label + fanqie.chapters()[index].title.c_str();
+            if (wrSerialCatalog()) {
+                auto& cached = wrCachedRows[index % wrCachedRows.size()];
+                if (cached.number != index + 1) cached = {index + 1, !wrLocalChapterPath(index).isEmpty()};
+                if (!cached.downloaded) label += "未下载  ";
+                return label + wrReadingCatalog->chapterTitles[index].c_str();
+            }
+            return label + reader.chapters()[index].name;
+        }
         case Page::Books:
             if (location == "/Books") {
                 if (index < ShelfActionCount) return ShelfActions[index];
@@ -1768,13 +1917,15 @@ void list(int y, unsigned skip = 0) {
     constexpr int rowHeight = 60;
     const unsigned count = listCount();
     const unsigned visible = (screen.height() - 54 - y) / rowHeight;
-    const unsigned first = selection >= skip + visible ? selection - visible + 1 : skip;
+    unsigned first = selection >= skip + visible ? selection - visible + 1 : skip;
+    if (chapterList() && count > visible)
+        first = min(selection > visible / 2 ? selection - visible / 2 : 0U, count - visible);
     for (unsigned i = first; i < count && i < first + visible; ++i) {
         row(entry(i), i, y + (i - first) * rowHeight);
     }
     if (count > skip + visible && visible) {
         const int h = visible * rowHeight;
-        const int thumb = h * visible / (count - skip);
+        const int thumb = max(5U, h * visible / (count - skip));
         const int top = y + (h - thumb) * (first - skip) / (count - skip - visible);
         screen.box(screen.width() - 24, y, 2, h, 3);
         screen.box(screen.width() - 26, top, 6, thumb);
@@ -1931,6 +2082,11 @@ void drawHome() {
 constexpr const char* NumberKeys[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9",
                                       "删除", "0", "跳转"};
 
+bool numberDialog() {
+    return dialog == Dialog::PageNumber || dialog == Dialog::Percent ||
+           dialog == Dialog::FanqieNumber || dialog == Dialog::ChapterNumber;
+}
+
 void drawNumberPad() {
     const int width = 326, height = 344;
     const int left = (screen.width() - width) / 2;
@@ -1939,9 +2095,17 @@ void drawNumberPad() {
     const bool range = dialog == Dialog::FanqieNumber;
     screen.box(left, top, width, height);
     screen.box(left + 2, top + 2, width - 4, height - 4, 1);
-    screen.centered(screen.width() / 2, top + 17, range ? ((page==Page::WeReadDetail ? wereadPickingLast : fanqiePickingLast) ? "结束章节" : "起始章节") : pageNumber ? "跳到页码" : "跳到百分比", 26);
-    screen.centered(screen.width() / 2, top + 56,
-                    jumpInput + (range ? " / " + String(page==Page::WeReadDetail ? wrCatalog->chapterIds.size() : fanqie.chapters().size()) : String(pageNumber ? " 页" : " %")), 30, 0, true);
+    const char* caption = pageNumber ? "跳到页码" : "跳到百分比";
+    String suffix = pageNumber ? " 页" : " %";
+    if (range) {
+        caption = (page == Page::WeReadDetail ? wereadPickingLast : fanqiePickingLast) ? "结束章节" : "起始章节";
+        suffix = " / " + String(page == Page::WeReadDetail ? wrCatalog->chapterIds.size() : fanqie.chapters().size());
+    } else if (dialog == Dialog::ChapterNumber) {
+        caption = "跳到目录序号";
+        suffix = " / " + String(chapterJumpTotal);
+    }
+    screen.centered(screen.width() / 2, top + 17, caption, 26);
+    screen.centered(screen.width() / 2, top + 56, jumpInput + suffix, 30, 0, true);
     for (unsigned i = 0; i < 12; ++i) {
         const int x = left + 19 + (i % 3) * 98;
         const int y = top + 105 + (i / 3) * 55;
@@ -2004,7 +2168,7 @@ void drawDialog() {
         drawWifiPassword();
         return;
     }
-    if (dialog == Dialog::PageNumber || dialog == Dialog::Percent || dialog == Dialog::FanqieNumber) {
+    if (numberDialog()) {
         drawNumberPad();
         return;
     }
@@ -2657,6 +2821,8 @@ void render(bool fullRefresh = false) {
             hints("返回", "菜单", "上一张", "下一张");
             break;
     }
+    if (chapterList() && listCount() > chapterActions())
+        screen.label(screen.width() - 194, 65, "长按 1 键跳章", 21);
     if (message.length()) {
         screen.box(26, screen.height() - 102, screen.width() - 52, 42);
         screen.box(27, screen.height() - 101, screen.width() - 54, 40, 1);
@@ -3429,9 +3595,11 @@ void restoreLockedPage() {
             const String book = recentBook(readingMode);
             if (cardOk && book.length()) openBook(book, false);
             if (reader.ready() && target != Page::Reader) {
-                if (target == Page::Chapters && readingMode == ReadingMode::Fanqie) openFanqieReaderChapters();
-                else enter(target);
-                if (listCount()) selection = min(focus, listCount() - 1);
+                if (target == Page::Chapters) openReaderChapters();
+                else {
+                    enter(target);
+                    if (listCount()) selection = min(focus, listCount() - 1);
+                }
                 returnFromSettings = lockedPage.settingsReturn;
             }
             break;
@@ -3597,13 +3765,13 @@ void previous() {
             queueWeReadProgress();
             if (readerReturnPage == Page::Home) enter(Page::Home, 0);
             else if (readerReturnPage == Page::Books) scan(readerReturnLocation, Page::Books, readerReturnFocus);
-            else if (readerReturnPage == Page::WeReadRange) enter(Page::WeReadRange, readerReturnFocus);
+            else if (readerReturnPage == Page::WeReadRange) enter(Page::WeReadRange, wrCatalogFocus());
             else if (readerReturnPage == Page::WeReadShelf) openWeReadOnline(readerReturnFocus);
             else if (readerReturnPage == Page::WeReadCache) enter(Page::WeReadCache, readerReturnFocus);
             else if (readerReturnPage == Page::FanqieCache) openFanqieCache(readerReturnFocus);
-            else if (readerReturnPage == Page::FanqieCatalog) restoreFanqieCatalog(readerReturnLocation, readerReturnFocus);
+            else if (readerReturnPage == Page::FanqieCatalog) restoreFanqieCatalog(readerReturnLocation);
             else if (readerReturnPage == Page::FanqieCachedCatalog)
-                restoreFanqieCatalog(readerReturnLocation, readerReturnFocus, true);
+                restoreFanqieCatalog(readerReturnLocation, UINT_MAX, true);
             else openShelf(readerReturnPage, readerReturnFocus, readerReturnLocation);
             break;
         case Page::Menu: enter(Page::Reader); break;
@@ -3770,7 +3938,8 @@ bool mountCard(Screen::FontLoad fontLoad = Screen::FontLoad::Boot) {
     return true;
 }
 
-void confirm() {
+void confirm(bool jumpToStart = false) {
+    const uint32_t chapterOffset = jumpToStart ? 0 : UINT32_MAX;
     switch (page) {
         case Page::Home:
             homeSelection = selection;
@@ -3885,7 +4054,7 @@ void confirm() {
                 fanqieBook = fanqie.shelf()[fanqieShelfFocus];
                 if (!wifiStation.connected() && fanqie.readCatalog(fanqieBook)) {
                     location = fanqieBook.id;
-                    enter(Page::FanqieCatalog, FanqieCatalogActions);
+                    enter(Page::FanqieCatalog, FanqieCatalogActions + fanqieCurrentRow());
                 } else requestFanqieJob(FanqieJob::Catalog);
             } else {
                 fanqieSyncLogin = false;
@@ -3902,7 +4071,7 @@ void confirm() {
         case Page::FanqieCachedCatalog:
             if (!selection) requestFanqieJob(FanqieJob::Updates);
             else if (selection <= fanqie.chapters().size())
-                openBook(FanqieClient::chapterPath(fanqieBook, fanqie.chapters()[selection - 1]), true, false);
+                openBook(FanqieClient::chapterPath(fanqieBook, fanqie.chapters()[selection - 1]), true, false, chapterOffset);
             break;
         case Page::FanqieProgress:
             if (selection + 1 == listCount()) finishFanqieProgress();
@@ -3923,8 +4092,11 @@ void confirm() {
             else {
                 fanqieChapter = fanqie.chapters()[selection - FanqieCatalogActions];
                 if (fanqie.cached(fanqieBook, fanqieChapter) != FanqieClient::Cache::Missing)
-                    openBook(FanqieClient::chapterPath(fanqieBook, fanqieChapter), true, false);
-                else requestFanqieJob(FanqieJob::Chapter);
+                    openBook(FanqieClient::chapterPath(fanqieBook, fanqieChapter), true, false, chapterOffset);
+                else {
+                    pendingChapterOffset = chapterOffset;
+                    requestFanqieJob(FanqieJob::Chapter);
+                }
             }
             break;
         case Page::FanqieDownload:
@@ -4010,8 +4182,11 @@ void confirm() {
             wrChapter=selection-1;
             if (wrChapter<wrCatalog->chapterIds.size()) {
                 const String cached=weread.serialPath(wereadSelectedBook,wrCatalog->chapterIds[wrChapter].c_str());
-                if (cached.length() && SD.exists(WeReadClient::archivePath(SD,cached))) openBook(cached,true,false);
-                else requestWeReadJob(WeReadJob::Chapter);
+                if (cached.length() && SD.exists(WeReadClient::archivePath(SD,cached))) openBook(cached, true, false, chapterOffset);
+                else {
+                    pendingChapterOffset = chapterOffset;
+                    requestWeReadJob(WeReadJob::Chapter);
+                }
             }
             break;
         case Page::WeReadProgress:
@@ -4103,9 +4278,7 @@ void confirm() {
                 queueWeReadProgress();
                 showReadingModes();
             } else if (selection == 0) {
-                if (readingMode == ReadingMode::Fanqie) openFanqieReaderChapters();
-                else if(readerReturnPage==Page::WeReadRange) enter(Page::WeReadRange,readerReturnFocus);
-                else { location = "章节目录"; enter(Page::Chapters); }
+                openReaderChapters();
             }
             else if (selection == 1 || selection == 2) {
                 if (readingMode == ReadingMode::Fanqie) {
@@ -4121,10 +4294,10 @@ void confirm() {
             else if (selection == 4) {
                 if (readingMode == ReadingMode::Fanqie) {
                     if (readerReturnPage == Page::FanqieCatalog)
-                        restoreFanqieCatalog(readerReturnLocation, readerReturnFocus);
+                        restoreFanqieCatalog(readerReturnLocation);
                     else openFanqieCache(fanqieCacheFocus);
                 } else if (readingMode == ReadingMode::Local) openShelf(Page::Covers);
-                else if (readerReturnPage == Page::WeReadRange) enter(Page::WeReadRange, readerReturnFocus);
+                else if (readerReturnPage == Page::WeReadRange) enter(Page::WeReadRange, wrCatalogFocus());
                 else if (readerReturnPage == Page::WeReadShelf) openWeReadOnline(readerReturnFocus);
                 else if (readerReturnPage == Page::WeReadCache) enter(Page::WeReadCache, readerReturnFocus);
                 else openWeReadLocal();
@@ -4139,7 +4312,17 @@ void confirm() {
             if (readingMode == ReadingMode::Fanqie) {
                 if (selection < fanqie.chapters().size()) {
                     const String path = FanqieClient::chapterPath(fanqieBook, fanqie.chapters()[selection]);
-                    openBook(path, false, false, path == reader.path() ? UINT32_MAX : 0);
+                    openBook(path, false, false, path == reader.path() ? chapterOffset : 0);
+                }
+            } else if (wrSerialCatalog()) {
+                const String path = wrLocalChapterPath(selection);
+                if (path.isEmpty()) { message = "该章尚未下载"; dirty = true; break; }
+                if (path != reader.path()) queueWeReadProgress();
+                const String source = reader.path();
+                openBook(path, false, false, path == source ? chapterOffset : 0);
+                if (!reader.ready() && !prepareBook(source)) {
+                    enter(Page::WeReadCache, readerReturnFocus);
+                    message = "无法打开章节，请检查 SD 卡";
                 }
             } else if (reader.jumpChapter(selection)) enterReaderWithFullRefresh();
             break;
@@ -4353,6 +4536,16 @@ void applyDialog() {
             message = applyReaderFont(path) ? "字体已应用" : "无法应用字体";
             break;
         }
+        case Dialog::ChapterNumber: {
+            const unsigned number = jumpInput.toInt();
+            if (!number || number > chapterJumpTotal) { message = "章号超出范围"; break; }
+            const unsigned actions = chapterActions(), count = listCount() - actions;
+            const unsigned row = chapternav::findRow(number, count, chapterNumber);
+            if (row == count) { message = "该章尚未下载"; break; }
+            selection = actions + row;
+            confirm(true);
+            break;
+        }
         case Dialog::FanqieNumber: {
             const long n = jumpInput.toInt();
             if (page==Page::WeReadDetail) {
@@ -4431,7 +4624,7 @@ void applyDialog() {
             } else showDialog(Dialog::DeleteWeReadCache);
             break;
         case Dialog::FanqieLocalMenu:
-            if (localBookAction == 0) restoreFanqieCatalog(fanqieCacheTarget.id, 1, true);
+            if (localBookAction == 0) restoreFanqieCatalog(fanqieCacheTarget.id, UINT_MAX, true);
             else showDialog(Dialog::DeleteFanqieCache);
             break;
         case Dialog::DeleteFanqieCache: {
@@ -4579,7 +4772,7 @@ void handle(const Event& event) {
     if (dialog != Dialog::None) {
         if (event.key == Key::One) showDialog(Dialog::None);
         else if (dialog == Dialog::WifiPassword) handleWifiPassword(event.key, front, direction);
-        else if (dialog == Dialog::Percent || dialog == Dialog::PageNumber || dialog == Dialog::FanqieNumber) {
+        else if (numberDialog()) {
             if (event.key == Key::Two) {
                 if (jumpKey == 11) { applyDialog(); return; }
                 if (jumpKey == 9) {
@@ -4627,6 +4820,10 @@ void handle(const Event& event) {
             previous();
             message = recordingFeedback(result);
         }
+        return;
+    }
+    if (event.key == Key::One && event.held && chapterList() && listCount() > chapterActions()) {
+        showChapterNumber();
         return;
     }
     if (event.key == Key::One && event.held && page == Page::FanqieCache && selection < fanqieCachedBooks.size()) {
@@ -4681,7 +4878,11 @@ void handle(const Event& event) {
         if (next != selection) { selection = next; currentImage = entries[selection]; dirty = true; }
     } else if (listCount()) {
         const unsigned next = cycle(int(selection) + direction, listCount());
-        if (next != selection) { selection = next; dirty = true; }
+        if (next != selection) {
+            if (chapterList()) message.clear();
+            selection = next;
+            dirty = true;
+        }
     }
 }
 
@@ -5065,7 +5266,7 @@ void loop() {
                         else if (wrCatalog->catalogFromCache) message = "未能刷新，正在使用缓存目录";
                         else if (wrCatalog->chapterIds.empty()) message = weReadCatalogMessage(wrCatalog->catalogIssue);
                     } else if (wereadJobSucceeded && !wrCatalog->sessionExpired && !wrCatalog->chapterIds.empty()) {
-                        enter(Page::WeReadRange, 1);
+                        enter(Page::WeReadRange, wrCatalogFocus());
                         if (wrCatalog->catalogFromCache) message = "未能刷新，正在使用缓存目录";
                     } else {
                         returnFromWeReadDownload();
@@ -5076,7 +5277,7 @@ void loop() {
                     break;
                 case WeReadJob::Chapter:
                     enter(Page::WeReadRange,wrChapter+1);
-                    if (wereadJobSucceeded) openBook(wereadJobPath,true,false);
+                    if (wereadJobSucceeded) openBook(wereadJobPath, true, false, pendingChapterOffset);
                     else message=weread.cancelled()?String("已取消下载"):weread.statusText();
                     break;
                 case WeReadJob::Download:

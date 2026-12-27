@@ -127,7 +127,7 @@ bool walkChapters(Fill fill, bool online, int& code, Add add) {
         String id = bookId(item["itemId"]);
         const char* title = item["title"] | "";
         return !id.length() || !*title || add(FanqieChapter{id.c_str(), title, item["isChapterLock"] | false,
-            item["realChapterOrder"].as<unsigned>(), item["newArrival"] | false});
+            item["newArrival"] | false, item["realChapterOrder"].as<unsigned>()});
     }, code);
 }
 
@@ -403,7 +403,7 @@ bool FanqieClient::readCatalog(const FanqieBook& book, bool offline) {
     chaptersBookId_ = book.id;
     chaptersOffline_ = offline;
     catalogRevision_ = bookRevision();
-    return offline ? downloadedCatalog(book, chapters_) : storedCatalog(book, chapters_);
+    return offline ? downloadedCatalog(book, chapters_, &offlineTotal_) : storedCatalog(book, chapters_);
 }
 
 bool FanqieClient::ensureCatalog(const FanqieBook& book, bool offline) {
@@ -420,7 +420,9 @@ unsigned FanqieClient::releaseCatalog() {
     return count;
 }
 
-bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows) const {
+bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows, unsigned* total) const {
+    if (total) *total = 0;
+    unsigned ordinal = 0;
     rows.clear();
     OnlineCatalogRows<OnlineCatalogText> ids;
     auto dir = storage_->open(bookDir(book));
@@ -434,15 +436,17 @@ bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows
     if (ids.empty()) return false;
     std::sort(ids.begin(), ids.end());
     OnlineCatalogRows<bool> listed(ids.size());
-    // Keep only downloaded rows as the SD catalog streams past us.
+    // Number before filtering; each cache attempt starts from chapter one.
     readCache(*storage_, catalogPath(book), [&](FanqieChapter chapter) {
+        chapter.ordinal = ++ordinal;
         const auto it = std::lower_bound(ids.begin(), ids.end(), chapter.id);
         if (it != ids.end() && *it == chapter.id) {
             listed[it - ids.begin()] = true;
             rows.push_back(std::move(chapter));
         }
         return true;
-    }, [&] { rows.clear(); std::fill(listed.begin(), listed.end(), false); });
+    }, [&] { ordinal = 0; rows.clear(); std::fill(listed.begin(), listed.end(), false); });
+    if (total) *total = ordinal;
     // Saved chapters remain readable even without a matching directory entry.
     for (size_t i = 0; i < ids.size(); ++i) {
         if (listed[i]) continue;

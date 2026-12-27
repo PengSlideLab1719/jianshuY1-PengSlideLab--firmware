@@ -21,8 +21,9 @@ struct FanqieChapter {
     OnlineCatalogText id;
     OnlineCatalogText title;
     bool locked = false;
-    unsigned order = 0;
     bool newArrival = false;
+    unsigned order = 0;
+    unsigned ordinal = 0; // One-based position before filtering downloaded rows, not realChapterOrder.
 };
 
 using FanqieCatalog = OnlineCatalogRows<FanqieChapter>;
@@ -49,7 +50,8 @@ public:
     bool readCatalog(const FanqieBook& book, bool offline = false);
     bool ensureCatalog(const FanqieBook& book, bool offline = false);
     unsigned releaseCatalog();
-    bool downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows) const;
+    bool downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows, unsigned* total = nullptr) const;
+    unsigned catalogSize() const { return chaptersOffline_ ? offlineTotal_ : chapters_.size(); }
     bool storedCatalog(const FanqieBook& book, FanqieCatalog& rows) const;
     bool fetchCatalog(const FanqieBook& book, FanqieCatalog* lookup = nullptr);
     unsigned bookRevision() const { return bookRevision_.load(); }
@@ -90,7 +92,7 @@ private:
     String chaptersBookId_;
     std::atomic<unsigned> bookRevision_{0};
     bool chaptersOffline_ = false;
-    unsigned catalogRevision_ = 0;
+    unsigned catalogRevision_ = 0, offlineTotal_ = 0;
     std::mutex coverMutex_;
     std::atomic<bool> cancelled_{false};
     std::atomic<unsigned> completed_{0}, pendingUpdates_{0};

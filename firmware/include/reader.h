@@ -48,6 +48,7 @@ public:
     String title() const;
     String meter() const;
     String chapter() const;
+    unsigned currentChapterIndex() const;
     size_t pageNumber() const { return pdf_ ? pdfPage_ + 1 : current_ + 1; }
     uint32_t pageRefreshKey() const;
     bool fullPageImage() const;
