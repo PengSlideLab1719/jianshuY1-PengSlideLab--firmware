@@ -50,7 +50,7 @@ public:
     bool readCatalog(const FanqieBook& book, bool offline = false);
     bool ensureCatalog(const FanqieBook& book, bool offline = false);
     unsigned releaseCatalog();
-    bool downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows, unsigned* total = nullptr) const;
+    bool downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows, unsigned* total = nullptr);
     unsigned catalogSize() const { return chaptersOffline_ ? offlineTotal_ : chapters_.size(); }
     bool storedCatalog(const FanqieBook& book, FanqieCatalog& rows) const;
     bool fetchCatalog(const FanqieBook& book, FanqieCatalog* lookup = nullptr);
@@ -94,6 +94,7 @@ private:
     bool chaptersOffline_ = false;
     unsigned catalogRevision_ = 0, offlineTotal_ = 0;
     std::mutex coverMutex_;
+    std::mutex chapterIndexMutex_;
     std::atomic<bool> cancelled_{false};
     std::atomic<unsigned> completed_{0}, pendingUpdates_{0};
     bool loginRequired_ = false;
@@ -102,4 +103,7 @@ private:
     bool finishLogin();
     bool commitPart(const String& path, bool written);
     bool saveFile(const String& path, const char* data, size_t length);
+    bool loadChapterIndex(const FanqieBook& book, OnlineCatalogRows<OnlineCatalogText>& ids);
+    bool saveChapterIndex(const FanqieBook& book, const OnlineCatalogRows<OnlineCatalogText>& ids);
+    void appendChapterIndex(const FanqieBook& book, const String& id);
 };

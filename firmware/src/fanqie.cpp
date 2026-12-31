@@ -420,11 +420,117 @@ unsigned FanqieClient::releaseCatalog() {
     return count;
 }
 
-bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows, unsigned* total) const {
+namespace {
+constexpr char ChapterIndexName[] = "/.chapters-v1";
+constexpr char ChapterIndexHeader[] = "Y1-FANQIE-CHAPTERS-1\n";
+}
+
+bool FanqieClient::loadChapterIndex(const FanqieBook& book, OnlineCatalogRows<OnlineCatalogText>& ids) {
+    ids.clear();
+    const String path = bookDir(book) + ChapterIndexName;
+    if (!storage_->exists(path)) return false;
+    auto file = storage_->open(path);
+    if (!file) return false;
+    String header = file.readStringUntil('\n');
+    if (header != "Y1-FANQIE-CHAPTERS-1") return false;
+    while (file.available()) {
+        String id = file.readStringUntil('\n');
+        id.trim();
+        if (!id.length()) continue;
+        if (!validBookId(id)) { ids.clear(); return false; }
+        ids.emplace_back(id.c_str());
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return true;
+}
+
+bool FanqieClient::saveChapterIndex(const FanqieBook& book, const OnlineCatalogRows<OnlineCatalogText>& ids) {
+    const String path = bookDir(book) + ChapterIndexName;
+    const String part = path + ".part";
+    File out = storage_->open(part, FILE_WRITE);
+    bool written = out && out.write(reinterpret_cast<const uint8_t*>(ChapterIndexHeader), sizeof(ChapterIndexHeader) - 1) == sizeof(ChapterIndexHeader) - 1;
+    for (const auto& id : ids) {
+        if (!written) break;
+        written = out.write(reinterpret_cast<const uint8_t*>(id.data()), id.size()) == id.size() && out.write('\n') == 1;
+    }
+    out.close();
+    return commitPart(path, written);
+}
+
+void FanqieClient::appendChapterIndex(const FanqieBook& book, const String& id) {
+    std::lock_guard<std::mutex> lock(chapterIndexMutex_);
+    const String path = bookDir(book) + ChapterIndexName;
+    if (storage_->exists(path)) {
+        auto index = storage_->open(path);
+        if (index && index.readStringUntil('\n') == "Y1-FANQIE-CHAPTERS-1") {
+            index.close();
+            auto out = storage_->open(path, FILE_APPEND);
+            if (out && out.print(id) == id.length() && out.write('\n') == 1) { out.close(); return; }
+            if (out) out.close();
+        } else if (index) {
+            index.close();
+        }
+        // If opening/appending failed, keep the old index until a complete
+        // replacement is ready. A transient SD read/write failure must not
+        // discard the only fast index (or leave the book without one).
+    }
+
+    // New books and legacy books first touched by a download get a complete
+    // index, not a one-row index that would hide chapters already on the card.
+    OnlineCatalogRows<OnlineCatalogText> ids;
+    auto dir = storage_->open(bookDir(book));
+    for (auto file = dir.openNextFile(); file; file = dir.openNextFile()) {
+        if (!cachedText(file)) continue;
+        const String name = file.name();
+        String chapterId = name.substring(0, name.length() - 4);
+        if (validBookId(chapterId)) ids.emplace_back(chapterId.c_str());
+    }
+    dir.close();
+    if (ids.empty()) ids.emplace_back(id.c_str());
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    saveChapterIndex(book, ids);
+}
+
+bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows, unsigned* total) {
+    const uint32_t started = millis();
+    std::lock_guard<std::mutex> lock(chapterIndexMutex_);
     if (total) *total = 0;
     unsigned ordinal = 0;
     rows.clear();
     OnlineCatalogRows<OnlineCatalogText> ids;
+    const bool indexed = loadChapterIndex(book, ids);
+    if (indexed) {
+        OnlineCatalogRows<bool> listed(ids.size());
+        const bool catalogRead = readCache(*storage_, catalogPath(book), [&](FanqieChapter chapter) {
+            chapter.ordinal = ++ordinal;
+            const auto it = std::lower_bound(ids.begin(), ids.end(), chapter.id);
+            if (it != ids.end() && *it == chapter.id) {
+                listed[it - ids.begin()] = true;
+                rows.push_back(std::move(chapter));
+            }
+            return true;
+        }, [&] { ordinal = 0; rows.clear(); std::fill(listed.begin(), listed.end(), false); });
+        if (!catalogRead) ordinal = 0;
+        if (total) *total = ordinal;
+        // Preserve readable cached chapters absent from an older or partial catalog.
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (listed[i]) continue;
+            FanqieChapter chapter{ids[i], ids[i]};
+            auto file = storage_->open(chapterPath(book, chapter));
+            if (!file) continue;
+            const String title = file.readStringUntil('\n');
+            if (title.length()) chapter.title = title.c_str();
+            rows.push_back(std::move(chapter));
+        }
+        Serial.printf("Y1 FQ local index=hit chapters=%u ms=%u\n", unsigned(rows.size()), unsigned(millis() - started));
+        return !rows.empty();
+    }
+
+    // One-time migration for a legacy book. Enumerating actual cached files is
+    // proportional to downloaded chapters (the remote catalog may be thousands
+    // of rows even when only one chapter is cached).
     auto dir = storage_->open(bookDir(book));
     for (auto file = dir.openNextFile(); file; file = dir.openNextFile()) {
         if (!cachedText(file)) continue;
@@ -435,8 +541,10 @@ bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows
     dir.close();
     if (ids.empty()) return false;
     std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     OnlineCatalogRows<bool> listed(ids.size());
-    // Number before filtering; each cache attempt starts from chapter one.
+    // Keep cached chapter order from the saved directory; append orphaned
+    // chapter files in numeric ID order as the legacy path did.
     readCache(*storage_, catalogPath(book), [&](FanqieChapter chapter) {
         chapter.ordinal = ++ordinal;
         const auto it = std::lower_bound(ids.begin(), ids.end(), chapter.id);
@@ -447,7 +555,6 @@ bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows
         return true;
     }, [&] { ordinal = 0; rows.clear(); std::fill(listed.begin(), listed.end(), false); });
     if (total) *total = ordinal;
-    // Saved chapters remain readable even without a matching directory entry.
     for (size_t i = 0; i < ids.size(); ++i) {
         if (listed[i]) continue;
         FanqieChapter chapter{ids[i], ids[i]};
@@ -456,6 +563,11 @@ bool FanqieClient::downloadedCatalog(const FanqieBook& book, FanqieCatalog& rows
         const String title = file.readStringUntil('\n');
         if (title.length()) chapter.title = title.c_str();
         rows.push_back(std::move(chapter));
+    }
+    if (!rows.empty() && saveChapterIndex(book, ids)) {
+        Serial.printf("Y1 FQ local index=migrate chapters=%u ms=%u\n", unsigned(rows.size()), unsigned(millis() - started));
+    } else {
+        Serial.printf("Y1 FQ local index=scan chapters=%u ms=%u\n", unsigned(rows.size()), unsigned(millis() - started));
     }
     return !rows.empty();
 }
@@ -793,6 +905,7 @@ FanqieClient::Download FanqieClient::download(const FanqieBook& book, const Fanq
     text.insert(0, (title + "\n\n").c_str());
     storage_->mkdir(bookDir(book));
     if (!saveFile(path, text.data(), text.size())) return Download::Failed;
+    appendChapterIndex(book, chapter.id.c_str());
     if (chaptersOffline_ && chaptersBookId_ == book.id) chaptersBookId_.clear();
     ++bookRevision_;
     return Download::Body;

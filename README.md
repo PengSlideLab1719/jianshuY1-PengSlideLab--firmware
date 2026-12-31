@@ -1,6 +1,11 @@
 # 简书 Y1 固件
 
-当前源码版本 **1.1.4**。已发布的安装包、固件镜像和安卓 App 可在 [GitHub Releases](https://github.com/PengSlideLab1719/jianshuY1-PengSlideLab--firmware/releases/latest) 下载。
+当前源码版本 **1.1.5**。已发布的安装包、固件镜像和安卓 App 可在 [GitHub Releases](https://github.com/PengSlideLab1719/jianshuY1-PengSlideLab--firmware/releases/latest) 下载。
+
+## 1.1.5 更新
+
+- 加快番茄小说本地书架打开已下载书籍的速度。缓存章节较多时，再次打开不再逐章扫描文件。
+- 已下载的书不用重新下载。升级后首次打开旧书时会自动建立索引，可能需要稍等；后续下载的新章节会自动加入索引。
 
 ## 1.1.4 更新
 
